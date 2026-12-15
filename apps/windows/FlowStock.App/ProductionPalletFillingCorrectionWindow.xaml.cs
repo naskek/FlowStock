@@ -1,6 +1,5 @@
 using System.ComponentModel;
 using System.Windows;
-using System.Windows.Controls.Primitives;
 using WpfTextBox = System.Windows.Controls.TextBox;
 using WpfTextChangedEventArgs = System.Windows.Controls.TextChangedEventArgs;
 
@@ -22,7 +21,7 @@ public partial class ProductionPalletFillingCorrectionWindow : Window
     {
         InitializeComponent();
         _services = services;
-        HuCombo.AddHandler(TextBoxBase.TextChangedEvent,
+        HuCombo.AddHandler(System.Windows.Controls.Primitives.TextBoxBase.TextChangedEvent,
             new System.Windows.Controls.TextChangedEventHandler(HuInput_TextChanged));
         HuCombo.SelectionChanged += HuCombo_SelectionChanged;
         HuCombo.Focus();
