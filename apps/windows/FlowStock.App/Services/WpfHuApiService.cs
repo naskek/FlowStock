@@ -41,6 +41,52 @@ public sealed class WpfHuApiService
             out hus);
     }
 
+    // Ограниченный read-only поиск для выпадающих подсказок. Не блокирует WPF dispatcher.
+    public async Task<IReadOnlyList<string>?> TrySearchHuCodesAsync(
+        string? search, int take, CancellationToken cancellationToken = default)
+    {
+        try
+        {
+            if (!TryLoadConfiguration(out var configuration))
+                return null;
+
+            var path = $"/api/hus?take={Math.Clamp(take, 1, 1000)}";
+            if (!string.IsNullOrWhiteSpace(search))
+                path += "&q=" + Uri.EscapeDataString(search.Trim());
+
+            using var handler = CreateHandler(configuration);
+            using var client = new HttpClient(handler)
+            {
+                BaseAddress = new Uri(configuration.BaseUrl!, UriKind.Absolute),
+                Timeout = TimeSpan.FromSeconds(configuration.TimeoutSeconds)
+            };
+            using var response = await client.GetAsync(path, cancellationToken).ConfigureAwait(false);
+            if (!response.IsSuccessStatusCode)
+                return null;
+
+            var json = await response.Content.ReadAsStringAsync(cancellationToken).ConfigureAwait(false);
+            using var document = JsonDocument.Parse(json);
+            if (document.RootElement.ValueKind != JsonValueKind.Array)
+                return null;
+
+            return document.RootElement.EnumerateArray()
+                .Select(MapHuRecord)
+                .Select(row => row.Code)
+                .Where(code => !string.IsNullOrWhiteSpace(code))
+                .Distinct(StringComparer.OrdinalIgnoreCase)
+                .ToArray();
+        }
+        catch (OperationCanceledException) when (cancellationToken.IsCancellationRequested)
+        {
+            return null;
+        }
+        catch (Exception ex)
+        {
+            _logger.Error("HU API search failed", ex);
+            return null;
+        }
+    }
+
     public bool TryGetHuByCode(string code, out HuRecord? record)
     {
         record = null;
