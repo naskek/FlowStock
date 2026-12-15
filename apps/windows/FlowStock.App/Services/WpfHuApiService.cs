@@ -26,11 +26,7 @@ public sealed class WpfHuApiService
     public bool TryGetHus(string? search, int take, out IReadOnlyList<HuRecord> hus)
     {
         hus = Array.Empty<HuRecord>();
-        var path = $"/api/hus?take={Math.Clamp(take, 1, 1000)}";
-        if (!string.IsNullOrWhiteSpace(search))
-        {
-            path += "&q=" + Uri.EscapeDataString(search.Trim());
-        }
+        var path = BuildHuSearchPath(search, take);
 
         return TryRead(
             path,
@@ -50,9 +46,7 @@ public sealed class WpfHuApiService
             if (!TryLoadConfiguration(out var configuration))
                 return null;
 
-            var path = $"/api/hus?take={Math.Clamp(take, 1, 1000)}";
-            if (!string.IsNullOrWhiteSpace(search))
-                path += "&q=" + Uri.EscapeDataString(search.Trim());
+            var path = BuildHuSearchPath(search, take);
 
             using var handler = CreateHandler(configuration);
             using var client = new HttpClient(handler)
@@ -85,6 +79,12 @@ public sealed class WpfHuApiService
             _logger.Error("HU API search failed", ex);
             return null;
         }
+    }
+
+    internal static string BuildHuSearchPath(string? search, int take)
+    {
+        var path = $"/api/hus?take={Math.Clamp(take, 1, 1000)}";
+        return string.IsNullOrWhiteSpace(search) ? path : path + "&q=" + Uri.EscapeDataString(search.Trim());
     }
 
     public bool TryGetHuByCode(string code, out HuRecord? record)
