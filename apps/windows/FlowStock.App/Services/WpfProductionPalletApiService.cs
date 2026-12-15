@@ -990,10 +990,13 @@ public sealed class WpfProductionPalletApiService
             var payload = await response.Content
                 .ReadFromJsonAsync<HuCorrectionConfirmResponse>(JsonOptions, cancellationToken)
                 .ConfigureAwait(false);
-            if (!response.IsSuccessStatusCode || payload == null)
+            if (!response.IsSuccessStatusCode || payload?.Ok != true || payload.AdjustmentId == null)
             {
+                var definitive = (int)response.StatusCode is 400 or 403 or 409
+                    && payload?.Ok == false && !string.IsNullOrWhiteSpace(payload.Error);
                 return WpfHuCorrectionConfirmResult.Failure(
-                    payload?.Message ?? await ReadApiErrorAsync(response).ConfigureAwait(false));
+                    payload?.Message ?? await ReadApiErrorAsync(response).ConfigureAwait(false))
+                    with { IsDefinitiveFailure = definitive };
             }
 
             return new WpfHuCorrectionConfirmResult(
@@ -1132,6 +1135,10 @@ public sealed class WpfProductionPalletApiService
 
     private sealed class HuCorrectionConfirmResponse
     {
+        [JsonPropertyName("ok")]
+        public bool? Ok { get; init; }
+        [JsonPropertyName("error")]
+        public string? Error { get; init; }
         [JsonPropertyName("replay")]
         public bool Replay { get; init; }
         [JsonPropertyName("message")]
@@ -2463,6 +2470,8 @@ public sealed record WpfHuCorrectionConfirmResult(
     long? CorDocId,
     long? ReplacementPrdDocId)
 {
+    public bool IsDefinitiveFailure { get; init; }
+
     public static WpfHuCorrectionConfirmResult Failure(string message) =>
         new(false, message, false, null, null, null, null, null);
 }
