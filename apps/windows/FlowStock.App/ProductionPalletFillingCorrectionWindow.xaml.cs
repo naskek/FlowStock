@@ -86,16 +86,10 @@ public partial class ProductionPalletFillingCorrectionWindow : Window
                 HuCorrectionSession.NormalizeHu(query) != HuCorrectionSession.NormalizeHu(HuCombo.Text))
                 return;
 
-            SetSuggestions(matches ?? Array.Empty<string>());
+            SetSuggestions(matches ?? Array.Empty<string>(), matches?.Count > 0 && HuCombo.IsKeyboardFocusWithin);
             SearchStatusText.Text = matches == null
                 ? "Не удалось загрузить подсказки. Можно ввести полный HU вручную."
                 : matches.Count == 0 ? "Совпадений нет." : string.Empty;
-            if (matches?.Count > 0 && HuCombo.IsKeyboardFocusWithin)
-            {
-                _suppressHuInput = true;
-                try { HuCombo.IsDropDownOpen = true; }
-                finally { _suppressHuInput = false; }
-            }
         }
         catch (OperationCanceledException) when (token.IsCancellationRequested)
         {
@@ -109,21 +103,25 @@ public partial class ProductionPalletFillingCorrectionWindow : Window
         }
     }
 
-    private void SetSuggestions(IReadOnlyList<string> suggestions)
+    internal void SetSuggestions(IReadOnlyList<string> suggestions, bool openDropDown = false)
     {
         var text = HuCombo.Text ?? string.Empty;
         var editor = HuCombo.Template.FindName("PART_EditableTextBox", HuCombo) as WpfTextBox;
-        var caret = editor?.CaretIndex ?? text.Length;
+        var selectionStart = editor?.SelectionStart ?? text.Length;
+        var selectionLength = editor?.SelectionLength ?? 0;
         _suppressHuInput = true;
         try
         {
             HuCombo.ItemsSource = suggestions;
             HuCombo.SelectedIndex = -1;
             HuCombo.Text = text;
+            if (openDropDown)
+                HuCombo.IsDropDownOpen = true;
             if (editor != null)
             {
                 editor.Text = text;
-                editor.CaretIndex = Math.Min(caret, text.Length);
+                // WPF выделяет весь запрос при раскрытии editable ComboBox.
+                editor.Select(selectionStart, selectionLength);
             }
         }
         finally
