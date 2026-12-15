@@ -24,6 +24,7 @@ public partial class ProductionPalletFillingCorrectionWindow : Window
         _services = services;
         HuCombo.AddHandler(TextBoxBase.TextChangedEvent,
             new System.Windows.Controls.TextChangedEventHandler(HuInput_TextChanged));
+        HuCombo.SelectionChanged += HuCombo_SelectionChanged;
         HuCombo.Focus();
         UpdateControls();
     }
@@ -47,6 +48,17 @@ public partial class ProductionPalletFillingCorrectionWindow : Window
         QueueSearch(editor.Text);
     }
 
+    private void HuCombo_SelectionChanged(object sender, System.Windows.Controls.SelectionChangedEventArgs e)
+    {
+        if (_suppressHuInput || _busy || _session.Pending != null || HuCombo.SelectedItem is not string code)
+            return;
+
+        if (_session.ChangeHu(code))
+            ClearPresentation();
+        CancelSearch();
+        SearchStatusText.Text = string.Empty;
+    }
+
     private void HuCombo_DropDownOpened(object sender, EventArgs e)
     {
         if (!_suppressHuInput && !_busy && _session.Pending == null && _searchCancellation == null)
@@ -60,10 +72,14 @@ public partial class ProductionPalletFillingCorrectionWindow : Window
         _searchCancellation = cancellation;
         var token = cancellation.Token;
         SearchStatusText.Text = "Поиск HU…";
-        // Устаревшие варианты не должны оставаться доступными для выбора.
-        SetSuggestions(Array.Empty<string>());
         try
         {
+            // Дать ComboBox завершить обработку собственного TextChanged до обновления ItemsSource.
+            await Task.Yield();
+            token.ThrowIfCancellationRequested();
+            if (HuCorrectionSession.NormalizeHu(query) != HuCorrectionSession.NormalizeHu(HuCombo.Text))
+                return;
+            SetSuggestions(Array.Empty<string>());
             await Task.Delay(250, token);
             var matches = await _services.WpfHuApi.TrySearchHuCodesAsync(query, SearchLimit, token);
             if (token.IsCancellationRequested || _searchCancellation != cancellation || _busy ||
