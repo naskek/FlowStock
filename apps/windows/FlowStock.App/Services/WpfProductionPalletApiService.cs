@@ -967,7 +967,7 @@ public sealed class WpfProductionPalletApiService
         {
             if (!TryLoadConfiguration(out var configuration))
             {
-                return WpfHuCorrectionConfirmResult.Failure("FlowStock Server API не настроен.") with { IsDefinitiveFailure = true };
+                return WpfHuCorrectionConfirmResult.Failure("FlowStock Server API не настроен.");
             }
 
             using var handler = CreateHandler(configuration);
