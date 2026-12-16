@@ -50,6 +50,7 @@ direct_produced_by_line AS (
     WHERE d.status = 'CLOSED'
       AND d.type = 'PRODUCTION_RECEIPT'
       AND dl.qty > 0
+" + InternalReceiptCorrectionSql.ExcludeCorrectedSource + @"
       AND NOT EXISTS (
           SELECT 1
           FROM doc_lines newer
@@ -68,6 +69,7 @@ unlinked_produced_by_item AS (
       AND d.type = 'PRODUCTION_RECEIPT'
       AND dl.order_line_id IS NULL
       AND dl.qty > 0
+" + InternalReceiptCorrectionSql.ExcludeCorrectedSource + @"
       AND NOT EXISTS (
           SELECT 1
           FROM doc_lines newer
