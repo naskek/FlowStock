@@ -603,6 +603,7 @@ direct_produced_by_line AS (
     WHERE d.status = 'CLOSED'
       AND d.type = 'PRODUCTION_RECEIPT'
       AND dl.qty > 0
+" + InternalReceiptCorrectionSql.ExcludeCorrectedSource + @"
       AND NOT EXISTS (
           SELECT 1
           FROM doc_lines newer
@@ -789,6 +790,7 @@ unlinked_produced_by_item AS (
       AND d.type = 'PRODUCTION_RECEIPT'
       AND dl.order_line_id IS NULL
       AND dl.qty > 0
+" + InternalReceiptCorrectionSql.ExcludeCorrectedSource + @"
       AND NOT EXISTS (
           SELECT 1
           FROM doc_lines newer
@@ -806,6 +808,7 @@ production_totals_by_order AS (
     WHERE d.status = 'CLOSED'
       AND d.type = 'PRODUCTION_RECEIPT'
       AND dl.qty > 0
+" + InternalReceiptCorrectionSql.ExcludeCorrectedSource + @"
       AND NOT EXISTS (
           SELECT 1
           FROM doc_lines newer
@@ -6708,6 +6711,7 @@ direct_produced_by_line AS (
     WHERE d.status = 'CLOSED'
       AND d.type = 'PRODUCTION_RECEIPT'
       AND dl.qty > 0
+{InternalReceiptCorrectionSql.ExcludeCorrectedSource}
       AND NOT EXISTS (
           SELECT 1
           FROM doc_lines newer
@@ -6726,6 +6730,7 @@ unlinked_produced_by_item AS (
       AND d.type = 'PRODUCTION_RECEIPT'
       AND dl.order_line_id IS NULL
       AND dl.qty > 0
+{InternalReceiptCorrectionSql.ExcludeCorrectedSource}
       AND NOT EXISTS (
           SELECT 1
           FROM doc_lines newer
@@ -6743,6 +6748,7 @@ production_totals_by_order AS (
     WHERE d.status = 'CLOSED'
       AND d.type = 'PRODUCTION_RECEIPT'
       AND dl.qty > 0
+{InternalReceiptCorrectionSql.ExcludeCorrectedSource}
       AND NOT EXISTS (
           SELECT 1
           FROM doc_lines newer
@@ -7357,8 +7363,8 @@ pallet_source AS (
 ),
 pallet_summary AS (
     SELECT ps.order_id,
-           COUNT(*) FILTER (WHERE ps.status <> @pallet_cancelled_status)::int AS planned_pallet_count,
-           COALESCE(SUM(ps.planned_qty) FILTER (WHERE ps.status <> @pallet_cancelled_status), 0)::double precision AS planned_qty,
+           COUNT(*) FILTER (WHERE ps.status IN ('PLANNED', 'PRINTED', 'FILLED'))::int AS planned_pallet_count,
+           COALESCE(SUM(ps.planned_qty) FILTER (WHERE ps.status IN ('PLANNED', 'PRINTED', 'FILLED')), 0)::double precision AS planned_qty,
            COUNT(*) FILTER (WHERE ps.status = @pallet_filled_status)::int AS filled_pallet_count,
            COALESCE(SUM(ps.planned_qty) FILTER (WHERE ps.status = @pallet_filled_status), 0)::double precision AS filled_qty
     FROM pallet_source ps
@@ -7386,7 +7392,6 @@ LEFT JOIN pallet_summary ON pallet_summary.order_id = os.id;
             command.Parameters.AddWithValue("@customer_order_type", OrderStatusMapper.TypeToString(OrderType.Customer));
             command.Parameters.AddWithValue("@internal_order_type", OrderStatusMapper.TypeToString(OrderType.Internal));
             command.Parameters.AddWithValue("@pallet_filled_status", ProductionPalletStatus.Filled);
-            command.Parameters.AddWithValue("@pallet_cancelled_status", ProductionPalletStatus.Cancelled);
             command.Parameters.AddWithValue("@qty_tolerance", StockQuantityRules.QtyTolerance);
 
             using var reader = command.ExecuteReader();
