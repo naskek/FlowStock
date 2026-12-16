@@ -4478,12 +4478,12 @@ public sealed class ProductionPalletService
         var effectiveOrderId = orderId ?? _data.GetDoc(docId)?.OrderId;
         return effectiveOrderId.HasValue
             ? BuildDocument(docId, BuildFillingPalletViews(_data, effectiveOrderId.Value, pallets))
-            : BuildDocument(docId, ExcludeCancelledPallets(pallets));
+            : BuildDocument(docId, SelectOperationalPallets(pallets));
     }
 
     private ProductionPalletDocument BuildDocument(long docId, IReadOnlyList<ProductionPallet> pallets)
     {
-        var activePallets = ExcludeCancelledPallets(pallets);
+        var activePallets = SelectOperationalPallets(pallets);
         var summary = BuildSummary(activePallets);
         var palletLineRows = activePallets
             .SelectMany(pallet => GetPalletLines(pallet).Select(line => new { Pallet = pallet, Line = line }))
@@ -4570,7 +4570,7 @@ public sealed class ProductionPalletService
         }
 
         var result = new List<ProductionPallet>();
-        foreach (var pallet in ExcludeCancelledPallets(pallets).Where(pallet => pallet.OrderId == orderId))
+        foreach (var pallet in SelectOperationalPallets(pallets).Where(pallet => pallet.OrderId == orderId))
         {
             if (TryBuildFillingPalletView(orderId, pallet, orderLinesById, out var view))
             {
@@ -4681,7 +4681,7 @@ public sealed class ProductionPalletService
 
     public static ProductionPalletSummary BuildSummary(IReadOnlyList<ProductionPallet> pallets)
     {
-        var active = ExcludeCancelledPallets(pallets);
+        var active = SelectOperationalPallets(pallets);
         var filled = active
             .Where(pallet => string.Equals(pallet.Status, ProductionPalletStatus.Filled, StringComparison.OrdinalIgnoreCase))
             .ToList();
@@ -4900,10 +4900,10 @@ public sealed class ProductionPalletService
         return pallet.OrderLineId.HasValue && pallet.OrderLineId.Value > 0;
     }
 
-    private static IReadOnlyList<ProductionPallet> ExcludeCancelledPallets(IReadOnlyList<ProductionPallet> pallets)
+    private static IReadOnlyList<ProductionPallet> SelectOperationalPallets(IReadOnlyList<ProductionPallet> pallets)
     {
         return pallets
-            .Where(pallet => !IsCancelledPallet(pallet))
+            .Where(pallet => ProductionPalletStatus.IsOperational(pallet.Status))
             .ToList();
     }
 

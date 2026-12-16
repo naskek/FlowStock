@@ -2111,6 +2111,26 @@ UPDATE production_pallets SET printed_at = created_at WHERE id = @pallet_id;",
         Assert.True(metrics.HasReceiptRemaining);
         Assert.Equal(13, metrics.PalletSummary.PlannedPalletCount);
         Assert.Equal(8, metrics.PalletSummary.FilledPalletCount);
+
+        // HTTP single-order and batch mapping rebuild the operational pallet summary
+        // through ProductionPalletService, independently of SQL order projections.
+        void AssertOperationalSummary(ProductionPalletSummary summary)
+        {
+            Assert.Equal(13, summary.PlannedPalletCount);
+            Assert.Equal(8, summary.FilledPalletCount);
+            Assert.Equal(5, summary.RemainingPalletCount);
+            Assert.Equal(70d, summary.PlannedQty, 6);
+            Assert.Equal(40d, summary.FilledQty, 6);
+            Assert.Equal(30d, summary.RemainingQty, 6);
+        }
+
+        AssertOperationalSummary(ProductionPalletService.BuildOrderOwnedPalletSummary(store, fixture.OrderId));
+        AssertOperationalSummary(store.GetOrderOwnedProductionPalletSummaries(new[] { fixture.OrderId })[fixture.OrderId]);
+        var context = production.GetFillingContext(fixture.OrderId);
+        AssertOperationalSummary(context.Document.Summary);
+        Assert.Equal(13, context.Document.Pallets.Count);
+        Assert.DoesNotContain(context.Document.Pallets, pallet => pallet.Status == ProductionPalletStatus.Corrected);
+
         Assert.Equal(40d,
             new OrderService(store).GetOrderLineViews(fixture.OrderId).Single().QtyProduced, 6);
 
@@ -2160,6 +2180,10 @@ VALUES (@id, @item_id, 70, 'CUSTOMER_ORDER');",
         Assert.False(finished.NeedsProductionPalletPlan);
         Assert.Equal(13, finished.FilledPalletCount);
         Assert.Equal(13, finished.PlannedPalletCount);
+        var finishedSummary = ProductionPalletService.BuildOrderOwnedPalletSummary(store, fixture.OrderId);
+        Assert.Equal(13, finishedSummary.PlannedPalletCount);
+        Assert.Equal(13, finishedSummary.FilledPalletCount);
+        Assert.Equal(0, finishedSummary.RemainingPalletCount);
         Assert.Equal(70d,
             new OrderService(store).GetOrderLineViews(fixture.OrderId).Single().QtyProduced, 6);
         Assert.DoesNotContain(store.GetOperationOrderCandidates(DocType.ProductionReceipt, prefix, 10),
