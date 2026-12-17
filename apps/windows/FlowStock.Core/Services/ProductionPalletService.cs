@@ -332,13 +332,7 @@ public sealed class ProductionPalletService
                     "Режим выбранного покрытия доступен только для клиентского заказа.");
             }
 
-            var lockedSourceOrderIds = store.GetOrders()
-                .Where(order => order.Type == OrderType.Internal)
-                .Where(order => order.Status is OrderStatus.Draft or OrderStatus.InProgress)
-                .Select(order => order.Id)
-                .Distinct()
-                .OrderBy(id => id)
-                .ToArray();
+            var lockedSourceOrderIds = GetInternalPlanAdoptionLockOrderIds(store);
             var lockOrderIds = lockedSourceOrderIds
                 .Append(orderId)
                 .Distinct()
@@ -531,13 +525,7 @@ public sealed class ProductionPalletService
                     "Режим переноса planned HU из внутреннего заказа доступен только для клиентского заказа.");
             }
 
-            var lockedSourceOrderIds = store.GetOrders()
-                .Where(order => order.Type == OrderType.Internal)
-                .Where(order => order.Status is OrderStatus.Draft or OrderStatus.InProgress)
-                .Select(order => order.Id)
-                .Distinct()
-                .OrderBy(id => id)
-                .ToArray();
+            var lockedSourceOrderIds = GetInternalPlanAdoptionLockOrderIds(store);
             var lockOrderIds = lockedSourceOrderIds
                 .Append(orderId)
                 .Distinct()
@@ -1287,6 +1275,21 @@ public sealed class ProductionPalletService
             ProjectedAdoptedQty = adoptionProjection.Adoptable.Sum(candidate => candidate.PlannedQty),
             ProjectedRemainingQtyAfterAdoption = adoptionProjection.RemainingQtyAfterAdoption
         };
+    }
+
+    private static long[] GetInternalPlanAdoptionLockOrderIds(IDataStore store)
+    {
+        // Preserve the full effective-open INTERNAL lock scope, independently
+        // of the selected items/pallets. Only optimize how the IDs are read.
+        var ids = store is IInternalPlanAdoptionLockScopeStore optimized
+            ? optimized.GetOpenInternalOrderIdsForPlanning()
+            : store.GetOrders()
+                .Where(order => order.Type == OrderType.Internal)
+                .Where(order => order.Status is OrderStatus.Draft or OrderStatus.InProgress)
+                .Select(order => order.Id)
+                .ToArray();
+
+        return ids.Distinct().OrderBy(id => id).ToArray();
     }
 
     private static IReadOnlyList<Order> GetRelevantPrePlanInternalOrders(

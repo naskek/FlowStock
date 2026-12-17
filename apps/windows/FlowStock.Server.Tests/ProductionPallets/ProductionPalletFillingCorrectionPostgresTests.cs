@@ -2208,10 +2208,94 @@ VALUES (@id, @item_id, 70, 'CUSTOMER_ORDER');",
         Assert.Equal(12, reopened.FilledPalletCount);
     }
 
+    [Fact]
+    public async Task InternalPlanAdoptionLockScope_MatchesCanonicalEffectiveStatuses_WithoutUnpagedRead()
+    {
+        var connectionString = ResolveRequiredPostgresTestConnectionString();
+        var prefix = $"LOCK-SCOPE-{Guid.NewGuid():N}";
+        await using var completed = await Fixture.Create(connectionString, prefix);
+        await using var connection = new NpgsqlConnection(connectionString);
+        await connection.OpenAsync();
+        var extraPrefix = prefix + "-extra-";
+
+        async Task<long> InsertOrder(string suffix, string type, string status, bool addDemand = false)
+        {
+            var id = await Fixture.Scalar(connection, @"
+INSERT INTO orders(order_ref, order_type, status, created_at)
+VALUES (@ref, @type, @status, @now) RETURNING id;",
+                ("@ref", extraPrefix + suffix), ("@type", type), ("@status", status),
+                ("@now", DateTime.Now.ToString("O")));
+            if (addDemand)
+            {
+                await Fixture.Execute(connection, @"
+INSERT INTO order_lines(order_id, item_id, qty_ordered, production_purpose)
+VALUES (@id, @item_id, 10, 'INTERNAL_STOCK');",
+                    ("@id", id), ("@item_id", completed.ItemId));
+            }
+
+            return id;
+        }
+
+        try
+        {
+            var draft = await InsertOrder("draft", "INTERNAL", "DRAFT");
+            var inProgress = await InsertOrder("in-progress", "INTERNAL", "IN_PROGRESS", addDemand: true);
+            var reopened = await InsertOrder("reopened", "INTERNAL", "SHIPPED", addDemand: true);
+            var cancelled = await InsertOrder("cancelled", "INTERNAL", "CANCELLED", addDemand: true);
+            var merged = await InsertOrder("merged", "INTERNAL", "MERGED", addDemand: true);
+            var legacyInternal = await InsertOrder("legacy", " internal ", "DRAFT");
+            var customer = await InsertOrder("customer", "CUSTOMER", "DRAFT");
+            await Fixture.Execute(connection, @"
+WITH backlog AS (
+    INSERT INTO orders(order_ref, order_type, status, created_at)
+    SELECT @prefix || 'customer-' || n, 'CUSTOMER', 'IN_PROGRESS', '2042-01-01T00:00:00'
+    FROM generate_series(1, 128) n RETURNING id
+)
+INSERT INTO order_lines(order_id, item_id, qty_ordered, production_purpose)
+SELECT id, @item_id, 10, 'CUSTOMER_ORDER' FROM backlog;",
+                ("@prefix", extraPrefix), ("@item_id", completed.ItemId));
+
+            var diagnostics = new List<PostgresDataStore.OrderSqlDiagnostics>();
+            var store = new PostgresDataStore(connectionString, diagnostics.Add);
+            Assert.Equal(OrderStatus.Shipped, store.GetOrder(completed.OrderId)!.Status);
+            Assert.Equal(OrderStatus.InProgress, store.GetOrder(reopened)!.Status);
+
+            var expected = store.GetOrders()
+                .Where(order => order.Type == OrderType.Internal
+                    && order.Status is OrderStatus.Draft or OrderStatus.InProgress)
+                .Select(order => order.Id)
+                .Distinct()
+                .OrderBy(id => id)
+                .ToArray();
+
+            using var scope = store.BeginOrderListSqlDiagnostics("adoption-lock-scope", queryPresent: false);
+            var actual = store.GetOpenInternalOrderIdsForPlanning();
+            Assert.Equal(expected, actual.ToArray());
+            Assert.Contains(draft, actual);
+            Assert.Contains(inProgress, actual);
+            Assert.Contains(reopened, actual);
+            Assert.Contains(legacyInternal, actual);
+            Assert.DoesNotContain(completed.OrderId, actual);
+            Assert.DoesNotContain(cancelled, actual);
+            Assert.DoesNotContain(merged, actual);
+            Assert.DoesNotContain(customer, actual);
+            Assert.DoesNotContain(diagnostics, entry => entry.CommandRole == "orders_unpaged_read");
+        }
+        finally
+        {
+            await Fixture.Execute(connection, @"
+DELETE FROM order_lines WHERE order_id IN (SELECT id FROM orders WHERE order_ref LIKE @prefix);
+DELETE FROM orders WHERE order_ref LIKE @prefix;",
+                ("@prefix", extraPrefix + "%"));
+        }
+    }
+
     [Theory]
-    [InlineData(false)]
-    [InlineData(true)]
-    public async Task AdoptLastCorrectedHu_PreservesHistoricalDraftAndCorrection(bool resetPartial)
+    [InlineData(false, false)]
+    [InlineData(true, false)]
+    [InlineData(false, true)]
+    [InlineData(true, true)]
+    public async Task AdoptLastCorrectedHu_PreservesHistoricalDraftAndCorrection(bool resetPartial, bool legacyMode)
     {
         var connectionString = ResolveRequiredPostgresTestConnectionString();
         var prefix = $"COR-ADOPT-{Guid.NewGuid():N}";
@@ -2220,7 +2304,8 @@ VALUES (@id, @item_id, 70, 'CUSTOMER_ORDER');",
         var sourceOrderId = filled?.OrderId ?? partial!.OrderId;
         var hu = filled?.Hu ?? partial!.Hu;
         var itemIds = resetPartial ? partial!.ItemIds : new[] { filled!.ItemId };
-        var store = new PostgresDataStore(connectionString);
+        var diagnostics = new List<PostgresDataStore.OrderSqlDiagnostics>();
+        var store = new PostgresDataStore(connectionString, diagnostics.Add);
         var requestId = Guid.NewGuid();
         var correction = new ProductionPalletFillingCorrectionService(store).Confirm(
             new ProductionPalletFillingCorrectionConfirmRequest
@@ -2287,11 +2372,18 @@ VALUES (@id, @item_id, @qty, 'CUSTOMER_ORDER', @group);",
             Assert.Contains(preview.InternalPlannedHuCandidates,
                 candidate => candidate.ProductionPalletId == palletId);
 
-            var result = production.PlanOrderApplySelectedCoverageThenPlan(customerId,
-                new ProductionPalletSelectedCoveragePlanRequest
-                {
-                    SelectedInternalProductionPalletIds = new[] { palletId }
-                });
+            ProductionPalletOrderPlanResult result;
+            using (store.BeginOrderListSqlDiagnostics("adoption-plan", queryPresent: false))
+            {
+                result = legacyMode
+                    ? production.PlanOrder(customerId, ProductionPalletPlanMode.AdoptInternalThenPlan)
+                    : production.PlanOrderApplySelectedCoverageThenPlan(customerId,
+                        new ProductionPalletSelectedCoveragePlanRequest
+                        {
+                            SelectedInternalProductionPalletIds = new[] { palletId }
+                        });
+            }
+            Assert.DoesNotContain(diagnostics, entry => entry.CommandRole == "orders_unpaged_read");
             Assert.Equal(1, result.AdoptedPalletCount);
             Assert.Equal(10d, result.AdoptedQty, 6);
             Assert.Equal(0, result.NewlyPlannedPalletCount);
