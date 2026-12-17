@@ -2208,6 +2208,131 @@ VALUES (@id, @item_id, 70, 'CUSTOMER_ORDER');",
         Assert.Equal(12, reopened.FilledPalletCount);
     }
 
+    [Theory]
+    [InlineData(false)]
+    [InlineData(true)]
+    public async Task AdoptLastCorrectedHu_PreservesHistoricalDraftAndCorrection(bool resetPartial)
+    {
+        var connectionString = ResolveRequiredPostgresTestConnectionString();
+        var prefix = $"COR-ADOPT-{Guid.NewGuid():N}";
+        await using var filled = resetPartial ? null : await Fixture.Create(connectionString, prefix);
+        await using var partial = resetPartial ? await PartialFixture.Create(connectionString, prefix) : null;
+        var sourceOrderId = filled?.OrderId ?? partial!.OrderId;
+        var hu = filled?.Hu ?? partial!.Hu;
+        var itemIds = resetPartial ? partial!.ItemIds : new[] { filled!.ItemId };
+        var store = new PostgresDataStore(connectionString);
+        var requestId = Guid.NewGuid();
+        var correction = new ProductionPalletFillingCorrectionService(store).Confirm(
+            new ProductionPalletFillingCorrectionConfirmRequest
+            {
+                RequestId = requestId.ToString(),
+                HuCode = hu,
+                ExpectedAction = resetPartial
+                    ? ProductionPalletFillingCorrectionAction.ResetPartial
+                    : ProductionPalletFillingCorrectionAction.CorrectFilled,
+                ReasonText = "Incorrect fill before adoption"
+            });
+        Assert.True(correction.Success, $"{correction.ErrorCode}: {correction.Message}");
+        var historicalDocId = resetPartial ? partial!.PrdDocId : correction.ReplacementPrdDocId!.Value;
+        var palletId = resetPartial ? partial!.PalletId : correction.ReplacementPalletId!.Value;
+        Assert.Equal(palletId, Assert.Single(store.GetProductionPalletsByDoc(historicalDocId)).Id);
+        Assert.True(store.HasFillingAdjustmentDocReference(historicalDocId));
+        if (!resetPartial)
+        {
+            Assert.True(store.HasFillingAdjustmentDocReference(filled!.SourcePrdDocId));
+            Assert.True(store.HasFillingAdjustmentDocReference(correction.CorDocId!.Value));
+        }
+
+        var historyBefore = System.Text.Json.JsonSerializer.Serialize(store.GetFillingCorrectionHistory(hu));
+        var adjustmentBefore = System.Text.Json.JsonSerializer.Serialize(store.GetFillingAdjustment(requestId));
+        var ledgerBefore = store.GetLedgerEntriesForHu(hu)
+            .Select(row => (row.DocId, row.ItemId, row.LocationId, row.QtyDelta)).OrderBy(row => row.DocId).ToArray();
+        Assert.Equal(resetPartial ? 0 : 2, ledgerBefore.Length);
+
+        await using var connection = new NpgsqlConnection(connectionString);
+        await connection.OpenAsync();
+        var customerId = await Fixture.Scalar(connection, @"
+INSERT INTO orders(order_ref, order_type, status, created_at)
+VALUES (@ref, 'CUSTOMER', 'IN_PROGRESS', @now) RETURNING id;",
+            ("@ref", $"{prefix}-customer"), ("@now", DateTime.Now.ToString("O")));
+        try
+        {
+            foreach (var itemId in itemIds)
+            {
+                await Fixture.Execute(connection, @"
+INSERT INTO order_lines(order_id, item_id, qty_ordered, production_purpose, production_pallet_group)
+VALUES (@id, @item_id, @qty, 'CUSTOMER_ORDER', @group);",
+                    ("@id", customerId), ("@item_id", itemId), ("@qty", resetPartial ? 5d : 10d),
+                    ("@group", resetPartial ? prefix : (object)DBNull.Value));
+            }
+            var production = new ProductionPalletService(store);
+            var preview = production.GetCustomerPrePlanCoveragePreview(customerId);
+            Assert.Contains(preview.InternalPlannedHuCandidates,
+                candidate => candidate.ProductionPalletId == palletId);
+
+            var result = production.PlanOrderApplySelectedCoverageThenPlan(customerId,
+                new ProductionPalletSelectedCoveragePlanRequest
+                {
+                    SelectedInternalProductionPalletIds = new[] { palletId }
+                });
+            Assert.Equal(1, result.AdoptedPalletCount);
+            Assert.Equal(10d, result.AdoptedQty, 6);
+            Assert.Equal(0, result.NewlyPlannedPalletCount);
+            var moved = store.GetProductionPalletByHu(hu)!;
+            Assert.Equal(palletId, moved.Id);
+            Assert.Equal(customerId, moved.OrderId);
+            Assert.NotEqual(historicalDocId, moved.PrdDocId);
+            Assert.Equal(10d, moved.PlannedQty, 6);
+            Assert.Equal(0d, store.GetOrderLines(sourceOrderId).Sum(line => line.QtyOrdered), 6);
+            Assert.Single(store.GetOrderCoverageTransfersByTargetOrder(customerId));
+            if (resetPartial)
+                Assert.Equal(OrderStatus.Merged, store.GetOrder(sourceOrderId)!.Status);
+
+            Assert.Equal(DocStatus.Draft, store.GetDoc(historicalDocId)!.Status);
+            Assert.Empty(store.GetProductionPalletsByDoc(historicalDocId));
+            Assert.Empty(store.GetDocLines(historicalDocId));
+            Assert.Equal(0, store.CountLedgerEntriesByDocId(historicalDocId));
+            Assert.Equal(historyBefore, System.Text.Json.JsonSerializer.Serialize(store.GetFillingCorrectionHistory(hu)));
+            Assert.Equal(adjustmentBefore, System.Text.Json.JsonSerializer.Serialize(store.GetFillingAdjustment(requestId)));
+            Assert.Equal(ledgerBefore, store.GetLedgerEntriesForHu(hu)
+                .Select(row => (row.DocId, row.ItemId, row.LocationId, row.QtyDelta)).OrderBy(row => row.DocId).ToArray());
+
+            var cleanup = EmptyDraftProductionReceiptCleanup.TryDeleteEmptyDraftProductionReceiptIfSafe(
+                store, sourceOrderId, historicalDocId);
+            Assert.False(cleanup.Deleted);
+            Assert.Equal("HAS_FILLING_ADJUSTMENT_HISTORY", cleanup.SkipReasonCode);
+
+            var unreferencedDocId = store.AddDoc(new Doc
+            {
+                DocRef = $"{prefix}-empty",
+                Type = DocType.ProductionReceipt,
+                Status = DocStatus.Draft,
+                CreatedAt = DateTime.Now,
+                OrderId = sourceOrderId,
+                OrderRef = store.GetOrder(sourceOrderId)!.OrderRef
+            });
+            Assert.False(store.HasFillingAdjustmentDocReference(unreferencedDocId));
+            Assert.True(EmptyDraftProductionReceiptCleanup.TryDeleteEmptyDraftProductionReceiptIfSafe(
+                store, sourceOrderId, unreferencedDocId).Deleted);
+            Assert.Null(store.GetDoc(unreferencedDocId));
+        }
+        finally
+        {
+            // The test's moved HU now belongs to the customer, while the correction retains
+            // its source history. Remove only this fixture's rows before disposing the source.
+            await Fixture.Execute(connection, @"
+DELETE FROM production_pallet_filling_adjustments WHERE request_id = @request_id;
+DELETE FROM order_coverage_transfers WHERE target_order_id = @id AND source_order_id = @source;
+DELETE FROM production_pallet_lines WHERE production_pallet_id IN (SELECT id FROM production_pallets WHERE order_id = @id);
+DELETE FROM production_pallets WHERE order_id = @id;
+DELETE FROM doc_lines WHERE doc_id IN (SELECT id FROM docs WHERE order_id = @id);
+DELETE FROM docs WHERE order_id = @id;
+DELETE FROM order_lines WHERE order_id = @id;
+DELETE FROM orders WHERE id = @id;",
+                ("@request_id", requestId), ("@id", customerId), ("@source", sourceOrderId));
+        }
+    }
+
     [Fact]
     public async Task CorrectFilled_ReplacementCanBeFilledAndCorrectedAgainAsRevisionChain()
     {

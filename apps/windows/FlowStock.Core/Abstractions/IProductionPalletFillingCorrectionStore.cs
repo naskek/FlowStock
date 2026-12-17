@@ -30,6 +30,7 @@ public interface ILineScopedMarkingCodeStore
 
 public interface IProductionPalletFillingCorrectionStore : IHuTransactionLockStore
 {
+    bool HasFillingAdjustmentDocReference(long docId);
     ProductionPalletFillingAdjustment? GetFillingAdjustment(Guid requestId);
     ProductionPalletFillingAdjustment? GetPredecessorFillingAdjustment(long sourcePalletId);
     bool TryClaimFillingAdjustment(

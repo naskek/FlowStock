@@ -76,6 +76,14 @@ public static class EmptyDraftProductionReceiptCleanup
             return new CleanupResult { DocId = prdDocId, Deleted = false, SkipReasonCode = "HAS_PALLET_LINES" };
         }
 
+        // A moved replacement HU can leave its original draft PRD operationally empty.
+        // The correction journal still references that document as immutable history.
+        if (store is IProductionPalletFillingCorrectionStore correctionStore
+            && correctionStore.HasFillingAdjustmentDocReference(prdDocId))
+        {
+            return new CleanupResult { DocId = prdDocId, Deleted = false, SkipReasonCode = "HAS_FILLING_ADJUSTMENT_HISTORY" };
+        }
+
         store.DeleteDoc(prdDocId);
         return new CleanupResult { DocId = prdDocId, Deleted = true };
     }
