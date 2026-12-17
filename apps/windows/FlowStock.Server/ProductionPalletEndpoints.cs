@@ -661,7 +661,8 @@ public static class ProductionPalletEndpoints
             is_selectable = row.IsSelectable,
             is_selected_by_default = row.IsSelectedByDefault,
             disabled_reason = row.DisabledReason,
-            has_marking_warning = row.HasMarkingWarning
+            has_marking_warning = row.HasMarkingWarning,
+            return_plan_warning = row.ReturnPlanWarning
         };
     }
 

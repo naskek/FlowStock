@@ -4434,6 +4434,12 @@ WITH target_pallets AS (
     FROM production_pallets pp
     INNER JOIN docs d ON d.id = pp.prd_doc_id
     WHERE pp.id = ANY(@pallet_ids)
+      AND NOT EXISTS (
+          SELECT 1 FROM order_coverage_transfers t
+          WHERE t.production_pallet_id = pp.id
+            AND t.transfer_type = 'PLANNED_PALLET_ADOPTION'
+            AND (t.compensation_kind IS NULL OR t.compensated_at IS NULL)
+      )
       AND pp.status IN (@planned_status, @printed_status)
       AND d.status = @draft_status
       AND pp.filled_at IS NULL
@@ -4514,6 +4520,12 @@ WITH target_pallets AS (
     FROM production_pallets pp
     INNER JOIN docs d ON d.id = pp.prd_doc_id
     WHERE pp.id = ANY(@pallet_ids)
+      AND NOT EXISTS (
+          SELECT 1 FROM order_coverage_transfers t
+          WHERE t.production_pallet_id = pp.id
+            AND t.transfer_type = 'PLANNED_PALLET_ADOPTION'
+            AND (t.compensation_kind IS NULL OR t.compensated_at IS NULL)
+      )
       AND pp.status IN (@planned_status, @printed_status)
       AND d.status = @draft_status
       AND pp.filled_at IS NULL
@@ -5212,7 +5224,10 @@ WHERE pp.id = @production_pallet_id
   AND source_doc.id = @source_prd_doc_id
   AND source_doc.order_id = @source_order_id
   AND source_doc.type = @production_receipt_type
-  AND source_doc.status <> @closed_status
+  AND source_doc.status = @draft_status
+  AND target_doc.status = @draft_status
+  AND (SELECT COUNT(*) FROM production_pallet_lines pll
+       WHERE pll.production_pallet_id = pp.id) = @component_count
   AND NOT EXISTS (
       SELECT 1
       FROM production_pallet_lines pll
@@ -5240,6 +5255,8 @@ WHERE pp.id = @production_pallet_id
                 updatePallet.Parameters.AddWithValue("@printed_status", ProductionPalletStatus.Printed);
                 updatePallet.Parameters.AddWithValue("@production_receipt_type", DocTypeMapper.ToOpString(DocType.ProductionReceipt));
                 updatePallet.Parameters.AddWithValue("@closed_status", DocTypeMapper.StatusToString(DocStatus.Closed));
+                updatePallet.Parameters.AddWithValue("@draft_status", DocTypeMapper.StatusToString(DocStatus.Draft));
+                updatePallet.Parameters.AddWithValue("@component_count", compensation.Lines.Count);
                 updatePallet.Parameters.AddWithValue("@qty_tolerance", StockQuantityRules.QtyTolerance);
                 if (updatePallet.ExecuteNonQuery() != 1)
                 {

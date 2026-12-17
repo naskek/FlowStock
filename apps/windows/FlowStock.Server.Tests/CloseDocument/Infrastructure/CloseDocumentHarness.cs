@@ -969,6 +969,8 @@ internal sealed class CloseDocumentHarness
 
         _store.Setup(store => store.LockItemsForOrderValidation(It.IsAny<IReadOnlyCollection<long>>()));
 
+        _store.Setup(store => store.GetOrderCoverageTransfersByTargetOrder(It.IsAny<long>()))
+            .Returns(Array.Empty<OrderCoverageTransfer>());
         _store.Setup(store => store.LockOrdersForUpdate(It.IsAny<IReadOnlyCollection<long>>()))
             .Returns<IReadOnlyCollection<long>>(ids =>
             {

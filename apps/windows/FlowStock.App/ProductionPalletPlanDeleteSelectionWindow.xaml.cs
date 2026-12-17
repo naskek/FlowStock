@@ -87,6 +87,20 @@ public partial class ProductionPalletPlanDeleteSelectionWindow : Window
             return;
         }
 
+        var returns = _rows.Where(row => row.IsSelectable && row.IsSelected
+                                         && !string.IsNullOrWhiteSpace(row.ReturnPlanWarning))
+            .Select(row => $"{row.HuCode}: {row.ReturnPlanWarning}")
+            .ToArray();
+        if (returns.Length > 0 && MessageBox.Show(this,
+                "Перенесённые паллеты не будут удалены физически:" + Environment.NewLine
+                + string.Join(Environment.NewLine, returns) + Environment.NewLine + Environment.NewLine
+                + "Продолжить?",
+                "Возврат паллет в INTERNAL", MessageBoxButton.YesNo, MessageBoxImage.Question,
+                MessageBoxResult.No) != MessageBoxResult.Yes)
+        {
+            return;
+        }
+
         DialogResult = true;
         Close();
     }
@@ -113,7 +127,9 @@ public partial class ProductionPalletPlanDeleteSelectionWindow : Window
             Status = row.Status;
             IsSelectable = row.IsSelectable;
             HasMarkingWarning = row.HasMarkingWarning;
+            ReturnPlanWarning = row.ReturnPlanWarning;
             Note = row.DisabledReason
+                   ?? row.ReturnPlanWarning
                    ?? (row.HasMarkingWarning ? "Внимание: по заказу уже формировалась ЧЗ/маркировка" : string.Empty);
             _isSelected = row.IsSelectable && row.IsSelectedByDefault;
         }
@@ -128,6 +144,7 @@ public partial class ProductionPalletPlanDeleteSelectionWindow : Window
         public string Status { get; }
         public bool IsSelectable { get; }
         public bool HasMarkingWarning { get; }
+        public string? ReturnPlanWarning { get; }
         public string Note { get; }
         public string GroupHeader => $"{ItemName} (строка {OrderLineId?.ToString(CultureInfo.InvariantCulture) ?? "-"})";
 

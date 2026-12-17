@@ -505,7 +505,8 @@ public sealed class WpfProductionPalletApiService
                     row.IsSelectable,
                     row.IsSelectedByDefault,
                     row.DisabledReason,
-                    row.HasMarkingWarning))
+                    row.HasMarkingWarning,
+                    row.ReturnPlanWarning))
                 .ToArray();
 
             return new WpfProductionPalletCancelPlanOptionsApiResult(
@@ -1468,6 +1469,9 @@ public sealed class WpfProductionPalletApiService
 
         [JsonPropertyName("has_marking_warning")]
         public bool HasMarkingWarning { get; init; }
+
+        [JsonPropertyName("return_plan_warning")]
+        public string? ReturnPlanWarning { get; init; }
     }
 
     private sealed class AdoptPlanResponse
@@ -2085,7 +2089,8 @@ public sealed record ProductionPalletCancelPlanSelectionRow(
     bool IsSelectable,
     bool IsSelectedByDefault,
     string? DisabledReason,
-    bool HasMarkingWarning);
+    bool HasMarkingWarning,
+    string? ReturnPlanWarning = null);
 
 public sealed record WpfProductionPalletAdoptPlanApiResult(
     bool IsSuccess,
