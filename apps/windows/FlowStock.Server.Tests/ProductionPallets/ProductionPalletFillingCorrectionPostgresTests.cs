@@ -2245,12 +2245,29 @@ VALUES (@id, @item_id, 70, 'CUSTOMER_ORDER');",
 
         var historyBefore = System.Text.Json.JsonSerializer.Serialize(store.GetFillingCorrectionHistory(hu));
         var adjustmentBefore = System.Text.Json.JsonSerializer.Serialize(store.GetFillingAdjustment(requestId));
+        var sourceLineIdsBefore = store.GetOrderLines(sourceOrderId).Select(line => line.Id).Order().ToArray();
+        Assert.NotEmpty(sourceLineIdsBefore);
+        Assert.All(sourceLineIdsBefore, id => Assert.True(store.HasFillingAdjustmentOrderLineReference(id)));
         var ledgerBefore = store.GetLedgerEntriesForHu(hu)
             .Select(row => (row.DocId, row.ItemId, row.LocationId, row.QtyDelta)).OrderBy(row => row.DocId).ToArray();
         Assert.Equal(resetPartial ? 0 : 2, ledgerBefore.Length);
 
         await using var connection = new NpgsqlConnection(connectionString);
         await connection.OpenAsync();
+        async Task<string> SnapshotAdjustmentLines()
+        {
+            await using var command = connection.CreateCommand();
+            command.CommandText = @"
+SELECT COALESCE(jsonb_agg(to_jsonb(al) ORDER BY al.id), '[]'::jsonb)::text
+FROM production_pallet_filling_adjustment_lines al
+JOIN production_pallet_filling_adjustments a ON a.id = al.adjustment_id
+WHERE a.request_id = @request_id;";
+            command.Parameters.AddWithValue("@request_id", requestId);
+            return (string)(await command.ExecuteScalarAsync())!;
+        }
+        var adjustmentLinesBefore = await SnapshotAdjustmentLines();
+        Assert.NotEqual("[]", adjustmentLinesBefore);
+
         var customerId = await Fixture.Scalar(connection, @"
 INSERT INTO orders(order_ref, order_type, status, created_at)
 VALUES (@ref, 'CUSTOMER', 'IN_PROGRESS', @now) RETURNING id;",
@@ -2283,7 +2300,10 @@ VALUES (@id, @item_id, @qty, 'CUSTOMER_ORDER', @group);",
             Assert.Equal(customerId, moved.OrderId);
             Assert.NotEqual(historicalDocId, moved.PrdDocId);
             Assert.Equal(10d, moved.PlannedQty, 6);
-            Assert.Equal(0d, store.GetOrderLines(sourceOrderId).Sum(line => line.QtyOrdered), 6);
+            var sourceLinesAfter = store.GetOrderLines(sourceOrderId);
+            Assert.Equal(sourceLineIdsBefore, sourceLinesAfter.Select(line => line.Id).Order().ToArray());
+            Assert.All(sourceLinesAfter, line => Assert.Equal(0d, line.QtyOrdered, 6));
+            Assert.Equal(adjustmentLinesBefore, await SnapshotAdjustmentLines());
             Assert.Single(store.GetOrderCoverageTransfersByTargetOrder(customerId));
             if (resetPartial)
                 Assert.Equal(OrderStatus.Merged, store.GetOrder(sourceOrderId)!.Status);
