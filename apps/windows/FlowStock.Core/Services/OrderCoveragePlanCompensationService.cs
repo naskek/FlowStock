@@ -9,13 +9,19 @@ internal static class OrderCoveragePlanCompensationService
 
     internal static IReadOnlyList<OrderCoverageTransfer> LockAndLoadForTarget(
         IDataStore store,
-        long targetOrderId)
+        long targetOrderId,
+        IReadOnlyCollection<long>? selectedPalletIds = null)
     {
+        var selectedIds = selectedPalletIds?.ToHashSet();
+        bool IsSelected(OrderCoverageTransfer transfer) =>
+            IsUncompensatedPlannedAdoption(transfer)
+            && (selectedIds == null || selectedIds.Contains(transfer.ProductionPalletId));
+
         IReadOnlyList<OrderCoverageTransfer> initial;
         try
         {
             initial = store.GetOrderCoverageTransfersByTargetOrder(targetOrderId)
-                .Where(IsUncompensatedPlannedAdoption)
+                .Where(IsSelected)
                 .ToArray();
         }
         catch (Exception ex) when (IsMockStoreException(ex))
@@ -41,7 +47,7 @@ internal static class OrderCoveragePlanCompensationService
         }
 
         var refreshed = store.GetOrderCoverageTransfersByTargetOrder(targetOrderId)
-            .Where(IsUncompensatedPlannedAdoption)
+            .Where(IsSelected)
             .ToArray();
         var lockedSet = lockedOrderIds.ToHashSet();
         var newlyObservedSourceIds = refreshed
@@ -90,6 +96,17 @@ internal static class OrderCoveragePlanCompensationService
             targetOrderId,
             lockedTransfers,
             transfer => transfer.Lines.Any(line => targetLineIdSet.Contains(line.TargetOrderLineId)));
+    }
+
+    internal static OrderCoveragePlanCompensationResult ReverseForTargetPallets(
+        IDataStore store,
+        long targetOrderId,
+        IReadOnlyList<OrderCoverageTransfer> lockedTransfers,
+        IReadOnlyCollection<long> targetPalletIds)
+    {
+        var selectedIds = targetPalletIds.ToHashSet();
+        return Reverse(store, targetOrderId, lockedTransfers,
+            transfer => selectedIds.Contains(transfer.ProductionPalletId));
     }
 
     private static OrderCoveragePlanCompensationResult Reverse(
@@ -372,7 +389,7 @@ internal static class OrderCoveragePlanCompensationService
                 "Нельзя компенсировать production coverage: provenance source больше не является INTERNAL.");
         }
 
-        if (source.Status is OrderStatus.Shipped or OrderStatus.Cancelled)
+        if (source.Status == OrderStatus.Cancelled)
         {
             throw new InvalidOperationException(
                 $"Нельзя компенсировать production coverage в INTERNAL со статусом {OrderStatusMapper.StatusToDisplayName(source.Status, source.Type)}.");
@@ -399,7 +416,7 @@ internal static class OrderCoveragePlanCompensationService
         }
     }
 
-    private static bool IsUncompensatedPlannedAdoption(OrderCoverageTransfer transfer)
+    internal static bool IsUncompensatedPlannedAdoption(OrderCoverageTransfer transfer)
     {
         return string.Equals(
                    transfer.TransferType,

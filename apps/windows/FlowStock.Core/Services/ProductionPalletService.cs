@@ -2033,12 +2033,12 @@ public sealed class ProductionPalletService
         var removedPalletIds = Array.Empty<long>();
         var skippedPalletIds = requestedIds;
         var cleanup = new ProductionPalletPlanCleanupCounts();
+        var returnedPalletIds = Array.Empty<long>();
+        var returnedLineCount = 0;
         _data.ExecuteInTransaction(store =>
         {
-            if (!store.LockOrdersForUpdate(new[] { orderId }))
-            {
-                throw new InvalidOperationException("Заказ не найден.");
-            }
+            var lockedTransfers = OrderCoveragePlanCompensationService.LockAndLoadForTarget(
+                store, orderId, requestedIds);
 
             var order = store.GetOrder(orderId) ?? throw new InvalidOperationException("Заказ не найден.");
             var orderBlockedReason = GetCancelPlanOrderBlockedReason(order);
@@ -2075,8 +2075,34 @@ public sealed class ProductionPalletService
                 return;
             }
 
-            cleanup = store.DeleteProductionPalletPlanPallets(selected.Select(pallet => pallet.Id).ToArray());
+            var eligibleIds = selected.Select(pallet => pallet.Id).ToHashSet();
+            var returning = lockedTransfers
+                .Where(transfer => eligibleIds.Contains(transfer.ProductionPalletId))
+                .ToArray();
+            returnedPalletIds = returning.Select(transfer => transfer.ProductionPalletId).Distinct().ToArray();
+            var returnedIdSet = returnedPalletIds.ToHashSet();
+            if (returning.Length > 0)
+            {
+                var compensation = OrderCoveragePlanCompensationService.ReverseForTargetPallets(
+                    store, orderId, lockedTransfers, returnedPalletIds);
+                if (compensation.CompensatedTransferCount != returning.Length)
+                {
+                    throw new InvalidOperationException("Не удалось вернуть выбранные перенесённые паллеты в INTERNAL.");
+                }
+
+                returnedLineCount = returning.SelectMany(transfer => transfer.Lines)
+                    .Select(line => line.SourceDocLineId).Distinct().Count();
+            }
+
+            // Adopted HUs leave this plan by RETURN_PLAN, never by physical deletion.
+            var ownPalletIds = eligibleIds.Where(id => !returnedIdSet.Contains(id)).ToArray();
+            if (ownPalletIds.Length > 0)
+            {
+                cleanup = store.DeleteProductionPalletPlanPallets(ownPalletIds);
+            }
+
             removedPalletIds = cleanup.RemovedPalletIds
+                .Concat(returnedPalletIds)
                 .Where(id => id > 0)
                 .Distinct()
                 .Order()
@@ -2095,7 +2121,7 @@ public sealed class ProductionPalletService
                 EmptyDraftProductionReceiptCleanup.TryDeleteEmptyDraftProductionReceiptIfSafe(store, orderId, prdDocId);
             }
 
-            if (cleanup.RemovedPalletCount > 0)
+            if (removedPalletIds.Length > 0)
             {
                 new OrderService(store).RefreshPersistedStatus(orderId);
             }
@@ -2105,13 +2131,15 @@ public sealed class ProductionPalletService
         {
             OrderId = orderId,
             PrdDocId = prdDocIds.FirstOrDefault(),
-            Message = cleanup.RemovedPalletCount > 0
-                ? "Выбранные паллеты удалены из плана."
-                : requestedIds.Length == 0
-                    ? "Нет выбранных паллет для удаления."
-                    : "Нет доступных для удаления паллет.",
-            RemovedPalletCount = cleanup.RemovedPalletCount,
-            RemovedLineCount = cleanup.RemovedLineCount,
+            Message = returnedPalletIds.Length > 0
+                ? $"Выбранные паллеты убраны из текущего плана. Возвращены в исходные INTERNAL: {returnedPalletIds.Length}."
+                : removedPalletIds.Length > 0
+                    ? "Выбранные паллеты удалены из плана."
+                    : requestedIds.Length == 0
+                        ? "Нет выбранных паллет для удаления."
+                        : "Нет доступных для удаления паллет.",
+            RemovedPalletCount = removedPalletIds.Length,
+            RemovedLineCount = cleanup.RemovedLineCount + returnedLineCount,
             RequestedPalletIds = requestedIds,
             RemovedPalletIds = removedPalletIds,
             SkippedPalletIds = skippedPalletIds
@@ -2133,6 +2161,17 @@ public sealed class ProductionPalletService
             .Where(HasOrderLineOwnership)
             .ToArray();
         var palletIdsWithLedger = _data.GetProductionPalletIdsWithLedger(pallets.Select(pallet => pallet.Id).ToArray());
+        var palletIdSet = pallets.Select(pallet => pallet.Id).ToHashSet();
+        var transfers = order.Type == OrderType.Customer
+            ? _data.GetOrderCoverageTransfersByTargetOrder(orderId)
+                .Where(OrderCoveragePlanCompensationService.IsUncompensatedPlannedAdoption)
+                .Where(transfer => palletIdSet.Contains(transfer.ProductionPalletId))
+                .ToLookup(transfer => transfer.ProductionPalletId)
+            : Array.Empty<OrderCoverageTransfer>().ToLookup(transfer => transfer.ProductionPalletId);
+        var sourceOrders = transfers.SelectMany(group => group)
+            .Select(transfer => transfer.SourceOrderId).Distinct()
+            .ToDictionary(id => id, id => _data.GetOrder(id));
+
         var rows = pallets
             .Select(pallet =>
             {
@@ -2142,6 +2181,33 @@ public sealed class ProductionPalletService
                     doc,
                     pallet,
                     palletIdsWithLedger.Contains(pallet.Id));
+                string? returnPlanWarning = null;
+                var adopted = transfers[pallet.Id].ToArray();
+                if (adopted.Length > 0 && eligibility.IsEligible)
+                {
+                    if (adopted.Length != 1)
+                    {
+                        eligibility = new CancelPlanEligibility(false, "Нельзя вернуть: неоднозначная история переноса.");
+                    }
+                    else
+                    {
+                        var transfer = adopted[0];
+                        var source = sourceOrders[transfer.SourceOrderId];
+                        if (source == null || source.Type != OrderType.Internal || source.Status == OrderStatus.Cancelled)
+                        {
+                            eligibility = new CancelPlanEligibility(false,
+                                "Нельзя вернуть: исходный INTERNAL не найден или отменён.");
+                        }
+                        else
+                        {
+                            returnPlanWarning = $"Будет возвращена в INTERNAL-заказ №{source.OrderRef}."
+                                + (source.Status == OrderStatus.Shipped
+                                    ? " Выполненный заказ будет снова открыт."
+                                    : " Если исходный заказ выполнится, он будет снова открыт.");
+                        }
+                    }
+                }
+
                 return new ProductionPalletCancelPlanRow
                 {
                     PalletId = pallet.Id,
@@ -2156,6 +2222,7 @@ public sealed class ProductionPalletService
                     IsSelectable = eligibility.IsEligible,
                     IsSelectedByDefault = eligibility.IsEligible,
                     DisabledReason = eligibility.DisabledReason,
+                    ReturnPlanWarning = returnPlanWarning,
                     HasMarkingWarning = false
                                         && string.Equals(pallet.Status, ProductionPalletStatus.Printed, StringComparison.OrdinalIgnoreCase)
                 };

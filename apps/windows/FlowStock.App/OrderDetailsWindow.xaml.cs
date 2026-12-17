@@ -1060,7 +1060,7 @@ public partial class OrderDetailsWindow : Window
 
             var idsText = result.RemovedPalletIds.Count == 0
                 ? string.Empty
-                : $"{Environment.NewLine}Удалены pallet_id: {string.Join(", ", result.RemovedPalletIds)}";
+                : $"{Environment.NewLine}Убраны из текущего плана pallet_id: {string.Join(", ", result.RemovedPalletIds)}";
             if (result.SkippedPalletIds.Count > 0)
             {
                 idsText += $"{Environment.NewLine}Пропущены pallet_id: {string.Join(", ", result.SkippedPalletIds)}";
@@ -1068,8 +1068,8 @@ public partial class OrderDetailsWindow : Window
 
             MessageBox.Show(
                 $"{result.Message}{Environment.NewLine}{Environment.NewLine}" +
-                $"Удалено паллет: {result.RemovedPalletCount}{Environment.NewLine}" +
-                $"Удалено строк выпуска: {result.RemovedLineCount}{idsText}",
+                $"Убрано паллет из плана: {result.RemovedPalletCount}{Environment.NewLine}" +
+                $"Убрано строк из текущего выпуска: {result.RemovedLineCount}{idsText}",
                 "Паллеты",
                 MessageBoxButton.OK,
                 MessageBoxImage.Information);

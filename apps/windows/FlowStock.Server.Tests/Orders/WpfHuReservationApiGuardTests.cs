@@ -271,6 +271,22 @@ public sealed class WpfHuReservationApiGuardTests
     }
 
     [Fact]
+    public void DeletePlanSelectionRow_PresentsServerReturnWarningOnlyForAdoptedHu()
+    {
+        const string warning = "Возврат в INTERNAL №460. Выполненный заказ будет снова открыт.";
+        var ordinary = new ProductionPalletCancelPlanSelectionRow(
+            1, 10, "PRD", 101, 100, "Товар", "HU-1", 600,
+            ProductionPalletStatus.Printed, true, true, null, false);
+        var adopted = ordinary with { PalletId = 2, HuCode = "HU-2", ReturnPlanWarning = warning };
+        var normalView = new ProductionPalletPlanDeleteSelectionWindow.ProductionPalletPlanDeleteRowViewModel(ordinary);
+        var adoptedView = new ProductionPalletPlanDeleteSelectionWindow.ProductionPalletPlanDeleteRowViewModel(adopted);
+        Assert.Null(normalView.ReturnPlanWarning);
+        Assert.Equal(warning, adoptedView.ReturnPlanWarning);
+        Assert.Equal(warning, adoptedView.Note);
+        Assert.True(adoptedView.IsSelected);
+    }
+
+    [Fact]
     public void OrderDetailsWindow_DeletePalletPlanSavesBeforeReadingCancelOptions()
     {
         var source = ReadRepoFile("apps", "windows", "FlowStock.App", "OrderDetailsWindow.xaml.cs");
