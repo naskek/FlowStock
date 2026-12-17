@@ -1154,6 +1154,14 @@ public sealed class ProductionPalletService
                     continue;
                 }
 
+                // Historical filling adjustments keep their original order-line identity
+                // even after the last HU has moved and source demand has reached zero.
+                if (store is IProductionPalletFillingCorrectionStore correctionStore
+                    && correctionStore.HasFillingAdjustmentOrderLineReference(sourceLine.Id))
+                {
+                    continue;
+                }
+
                 store.DeleteOrderLine(sourceLine.Id);
             }
         }
