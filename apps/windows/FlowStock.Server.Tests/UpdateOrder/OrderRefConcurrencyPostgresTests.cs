@@ -256,6 +256,9 @@ WHERE a.application_name=@app AND l.granted AND l.locktype='relation'
         public Fixture()
         {
             Store = new PostgresDataStore(ConnectionString);
+            // Prepare the same legacy runtime schema as the other PostgreSQL fixtures.
+            // Do not depend on a different test having initialized the shared database.
+            Store.Initialize();
             _typeId = Store.AddItemType(new ItemType { Name = Token, EnableMinStockControl = true });
             ItemId = Store.AddItem(new Item { Name = Token, BaseUom = "шт", ItemTypeId = _typeId, MinStockQty = 100, MaxQtyPerHu = 10 });
             FirstId = SeedOrder(Token + "-one");
