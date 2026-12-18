@@ -263,6 +263,36 @@ jobs:
             $difference | Format-Table | Out-String | Write-Error
             throw "Applied migration chain differs from tracked migration chain."
           }
+      - name: Run order reference concurrency tests on clean migrated clone
+        shell: pwsh
+        env:
+          FLOWSTOCK_POSTGRES_TEST_CONNECTION: Host=127.0.0.1;Port=15432;Database=flowstock_order_ref_test;Username=flowstock_test;Password=flowstock_test;Pooling=false
+        run: |
+          # Clone the verified migration-only state; the full suite must still start on
+          # the original, untouched database regardless of this class's initialization.
+          if ($env:PGHOST -ne '127.0.0.1' -or $env:PGPORT -ne '15432' -or $env:PGDATABASE -ne 'flowstock_test') {
+            throw 'Unexpected disposable PostgreSQL test target.'
+          }
+          & psql --no-password -d postgres -v ON_ERROR_STOP=1 -c 'CREATE DATABASE flowstock_order_ref_test TEMPLATE flowstock_test;'
+          if ($LASTEXITCODE -ne 0) { throw 'Cannot create isolated migrated test database.' }
+          try {
+            & psql --no-password -d flowstock_order_ref_test -v ON_ERROR_STOP=1 -c "SELECT EXISTS (SELECT 1 FROM information_schema.columns WHERE table_schema = 'public' AND table_name = 'item_types' AND column_name = 'min_stock_uses_order_binding') AS binding_column_before_fixture;"
+            if ($LASTEXITCODE -ne 0) { throw 'Cannot inspect fresh migrated test database.' }
+            dotnet test apps/windows/FlowStock.Server.Tests/FlowStock.Server.Tests.csproj `
+              -c Release --no-build `
+              --filter "FullyQualifiedName~FlowStock.Server.Tests.UpdateOrder.OrderRefConcurrencyPostgresTests" `
+              --logger "trx;LogFilePrefix=order-ref-isolated" `
+              --results-directory "$env:RUNNER_TEMP\test-results\order-ref-isolated" `
+              -- xUnit.ParallelizeTestCollections=false
+            if ($LASTEXITCODE -ne 0) { throw "Isolated order reference tests failed with exit code $LASTEXITCODE." }
+            & tools/ci/assert-trx.ps1 `
+              -Path "$env:RUNNER_TEMP\test-results\order-ref-isolated" `
+              -RequiredTestClasses @("FlowStock.Server.Tests.UpdateOrder.OrderRefConcurrencyPostgresTests") `
+              -RequireOnlyPassed
+          } finally {
+            & psql --no-password -d postgres -v ON_ERROR_STOP=1 -c 'DROP DATABASE flowstock_order_ref_test;'
+            if ($LASTEXITCODE -ne 0) { throw 'Isolated migrated test database cleanup failed.' }
+          }
       - name: Run PostgreSQL regression suite
         shell: pwsh
         run: |
