@@ -505,7 +505,8 @@ public sealed class WpfProductionPalletApiService
                     row.IsSelectable,
                     row.IsSelectedByDefault,
                     row.DisabledReason,
-                    row.HasMarkingWarning))
+                    row.HasMarkingWarning,
+                    row.ReturnPlanWarning))
                 .ToArray();
 
             return new WpfProductionPalletCancelPlanOptionsApiResult(
@@ -990,10 +991,13 @@ public sealed class WpfProductionPalletApiService
             var payload = await response.Content
                 .ReadFromJsonAsync<HuCorrectionConfirmResponse>(JsonOptions, cancellationToken)
                 .ConfigureAwait(false);
-            if (!response.IsSuccessStatusCode || payload == null)
+            if (!response.IsSuccessStatusCode || payload?.Ok != true || payload.AdjustmentId == null)
             {
+                var definitive = (int)response.StatusCode is 400 or 403 or 409
+                    && payload?.Ok == false && !string.IsNullOrWhiteSpace(payload.Error);
                 return WpfHuCorrectionConfirmResult.Failure(
-                    payload?.Message ?? await ReadApiErrorAsync(response).ConfigureAwait(false));
+                    payload?.Message ?? await ReadApiErrorAsync(response).ConfigureAwait(false))
+                    with { IsDefinitiveFailure = definitive };
             }
 
             return new WpfHuCorrectionConfirmResult(
@@ -1132,6 +1136,10 @@ public sealed class WpfProductionPalletApiService
 
     private sealed class HuCorrectionConfirmResponse
     {
+        [JsonPropertyName("ok")]
+        public bool? Ok { get; init; }
+        [JsonPropertyName("error")]
+        public string? Error { get; init; }
         [JsonPropertyName("replay")]
         public bool Replay { get; init; }
         [JsonPropertyName("message")]
@@ -1461,6 +1469,9 @@ public sealed class WpfProductionPalletApiService
 
         [JsonPropertyName("has_marking_warning")]
         public bool HasMarkingWarning { get; init; }
+
+        [JsonPropertyName("return_plan_warning")]
+        public string? ReturnPlanWarning { get; init; }
     }
 
     private sealed class AdoptPlanResponse
@@ -2078,7 +2089,8 @@ public sealed record ProductionPalletCancelPlanSelectionRow(
     bool IsSelectable,
     bool IsSelectedByDefault,
     string? DisabledReason,
-    bool HasMarkingWarning);
+    bool HasMarkingWarning,
+    string? ReturnPlanWarning = null);
 
 public sealed record WpfProductionPalletAdoptPlanApiResult(
     bool IsSuccess,
@@ -2463,6 +2475,8 @@ public sealed record WpfHuCorrectionConfirmResult(
     long? CorDocId,
     long? ReplacementPrdDocId)
 {
+    public bool IsDefinitiveFailure { get; init; }
+
     public static WpfHuCorrectionConfirmResult Failure(string message) =>
         new(false, message, false, null, null, null, null, null);
 }

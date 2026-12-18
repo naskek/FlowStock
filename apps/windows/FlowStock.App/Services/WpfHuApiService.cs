@@ -26,11 +26,7 @@ public sealed class WpfHuApiService
     public bool TryGetHus(string? search, int take, out IReadOnlyList<HuRecord> hus)
     {
         hus = Array.Empty<HuRecord>();
-        var path = $"/api/hus?take={Math.Clamp(take, 1, 1000)}";
-        if (!string.IsNullOrWhiteSpace(search))
-        {
-            path += "&q=" + Uri.EscapeDataString(search.Trim());
-        }
+        var path = BuildHuSearchPath(search, take);
 
         return TryRead(
             path,
@@ -39,6 +35,56 @@ public sealed class WpfHuApiService
                 : new List<HuRecord>(),
             "hu-list",
             out hus);
+    }
+
+    // Ограниченный read-only поиск для выпадающих подсказок. Не блокирует WPF dispatcher.
+    public async Task<IReadOnlyList<string>?> TrySearchHuCodesAsync(
+        string? search, int take, CancellationToken cancellationToken = default)
+    {
+        try
+        {
+            if (!TryLoadConfiguration(out var configuration))
+                return null;
+
+            var path = BuildHuSearchPath(search, take);
+
+            using var handler = CreateHandler(configuration);
+            using var client = new HttpClient(handler)
+            {
+                BaseAddress = new Uri(configuration.BaseUrl!, UriKind.Absolute),
+                Timeout = TimeSpan.FromSeconds(configuration.TimeoutSeconds)
+            };
+            using var response = await client.GetAsync(path, cancellationToken).ConfigureAwait(false);
+            if (!response.IsSuccessStatusCode)
+                return null;
+
+            var json = await response.Content.ReadAsStringAsync(cancellationToken).ConfigureAwait(false);
+            using var document = JsonDocument.Parse(json);
+            if (document.RootElement.ValueKind != JsonValueKind.Array)
+                return null;
+
+            return document.RootElement.EnumerateArray()
+                .Select(MapHuRecord)
+                .Select(row => row.Code)
+                .Where(code => !string.IsNullOrWhiteSpace(code))
+                .Distinct(StringComparer.OrdinalIgnoreCase)
+                .ToArray();
+        }
+        catch (OperationCanceledException) when (cancellationToken.IsCancellationRequested)
+        {
+            return null;
+        }
+        catch (Exception ex)
+        {
+            _logger.Error("HU API search failed", ex);
+            return null;
+        }
+    }
+
+    internal static string BuildHuSearchPath(string? search, int take)
+    {
+        var path = $"/api/hus?take={Math.Clamp(take, 1, 1000)}";
+        return string.IsNullOrWhiteSpace(search) ? path : path + "&q=" + Uri.EscapeDataString(search.Trim());
     }
 
     public bool TryGetHuByCode(string code, out HuRecord? record)

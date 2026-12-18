@@ -16,16 +16,21 @@
 
         <StackPanel Orientation="Horizontal">
             <TextBlock Text="HU" VerticalAlignment="Center" />
-            <TextBox x:Name="HuTextBox" Width="300" Margin="8,0,8,0" />
-            <Button Content="Preview" Padding="14,4" Click="Preview_Click" />
-            <Button Content="История" Padding="14,4" Margin="8,0,0,0" Click="History_Click" />
+            <ComboBox x:Name="HuCombo" Width="230" Margin="8,0,8,0"
+                      IsEditable="True" IsTextSearchEnabled="False" StaysOpenOnEdit="True"
+                      DropDownOpened="HuCombo_DropDownOpened"
+                      ToolTip="Введите часть номера HU или выберите из списка." />
+            <Button x:Name="PreviewButton" Content="Preview" Padding="14,4" Click="Preview_Click" />
+            <Button x:Name="HistoryButton" Content="История" Padding="14,4" Margin="8,0,0,0" Click="History_Click" />
+            <Button x:Name="NextHuButton" Content="Следующая HU" Padding="14,4" Margin="8,0,0,0"
+                    Click="NextHu_Click" />
         </StackPanel>
 
         <Border Grid.Row="1" Margin="0,12,0,8" Padding="10" BorderBrush="#D0D7DE" BorderThickness="1">
             <StackPanel>
+                <TextBlock x:Name="SearchStatusText" Foreground="#667085" TextWrapping="Wrap" />
                 <TextBlock x:Name="ActionText" FontWeight="SemiBold" FontSize="15" />
                 <TextBlock x:Name="SourceText" Margin="0,4,0,0" TextWrapping="Wrap" />
-                <TextBlock x:Name="MarkingText" Margin="0,4,0,0" />
                 <TextBlock x:Name="LedgerText" Margin="0,4,0,0" TextWrapping="Wrap" />
                 <TextBlock x:Name="BlockersText" Margin="0,6,0,0" Foreground="#B42318" TextWrapping="Wrap" />
             </StackPanel>
@@ -81,7 +86,7 @@
             </StackPanel>
             <StackPanel DockPanel.Dock="Right" Orientation="Horizontal" HorizontalAlignment="Right">
                 <Button x:Name="ConfirmButton" Content="Подтвердить" IsEnabled="False" Padding="16,5" Click="Confirm_Click" />
-                <Button Content="Закрыть" Margin="8,0,0,0" Padding="16,5" Click="Close_Click" />
+                <Button x:Name="CloseButton" Content="Закрыть" Margin="8,0,0,0" Padding="16,5" Click="Close_Click" />
             </StackPanel>
         </DockPanel>
     </Grid>

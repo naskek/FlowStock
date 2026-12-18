@@ -35,6 +35,7 @@ public partial class OrderDetailsWindow : Window
     private long? _orderId;
     private bool _isLoading;
     private bool _hasUnsavedChanges;
+    private bool _saveInProgress;
     private bool _allowCloseWithoutPrompt;
     private bool _suppressPartnerFilter;
     private bool _productionPalletHuLocked;
@@ -68,8 +69,10 @@ public partial class OrderDetailsWindow : Window
         InitializeComponent();
         InitializeData();
         _liveRefreshSubscription = RegisterLiveRefresh();
-        LoadPartners();
-        PrepareNewOrder();
+        Title = "Новый заказ";
+        ((UIElement)Content).IsEnabled = false;
+        SaveStatusText.Text = "Загрузка заказа…";
+        Loaded += InitializeNewOrderAsync;
     }
 
     public OrderDetailsWindow(AppServices services, long orderId)
@@ -117,6 +120,7 @@ public partial class OrderDetailsWindow : Window
                && IsActive
                && !_isLoading
                && !_hasUnsavedChanges
+               && !_saveInProgress
                && !_isQtyPersistInProgress
                && !_liveRefreshInProgress
                && !IsOrderLinesGridInteracting();
@@ -263,15 +267,54 @@ public partial class OrderDetailsWindow : Window
         RestoreComboText(PartnerCombo, text);
     }
 
-    private void PrepareNewOrder()
+    private async void InitializeNewOrderAsync(object sender, RoutedEventArgs e)
+    {
+        Loaded -= InitializeNewOrderAsync;
+        var elapsed = Stopwatch.StartNew();
+        try
+        {
+            // The synchronous read clients run off the dispatcher. Only plain
+            // reference data crosses back to the UI; no controls leave this thread.
+            var references = await Task.Run(() =>
+            {
+                var stage = Stopwatch.StartNew();
+                var partnersOk = _services.WpfPartnerApi.TryGetPartners(out var partners);
+                _services.AppLogger.Info($"new_order_load partners_ms={stage.ElapsedMilliseconds} ok={partnersOk}");
+                stage.Restart();
+                var refOk = _services.WpfReadApi.TryGenerateNextOrderRef(out var orderRef);
+                _services.AppLogger.Info($"new_order_load next_ref_ms={stage.ElapsedMilliseconds} ok={refOk}");
+                if (!partnersOk || !refOk)
+                    throw new InvalidOperationException("Не удалось загрузить новый заказ. Откройте «Новый заказ» повторно.");
+                return (Partners: partners, OrderRef: orderRef);
+            });
+            if (_isClosed) return;
+            _partnersAll.Clear();
+            _partnersAll.AddRange(references.Partners
+                .Where(entry => entry.Status != PartnerStatus.Supplier).Select(entry => entry.Partner));
+            ApplyPartnerFilter();
+            PrepareNewOrder(references.OrderRef);
+            ((UIElement)Content).IsEnabled = true;
+        }
+        catch (Exception ex)
+        {
+            _services.AppLogger.Error("New order initialization failed", ex);
+            if (_isClosed) return;
+            MessageBox.Show(ex.Message, "Заказы", MessageBoxButton.OK, MessageBoxImage.Warning);
+            Close();
+        }
+        finally
+        {
+            _services.AppLogger.Info($"new_order_load completed_ms={elapsed.ElapsedMilliseconds} closed={_isClosed}");
+        }
+    }
+
+    private void PrepareNewOrder(string orderRef)
     {
         BeginLoad();
         Title = "Новый заказ";
         _order = null;
         _orderId = null;
-        OrderRefBox.Text = _services.WpfReadApi.TryGenerateNextOrderRef(out var orderRef)
-            ? orderRef
-            : GenerateNextOrderRef();
+        OrderRefBox.Text = orderRef;
         TypeCombo.SelectedItem = _typeOptions.First(option => option.Type == OrderType.Customer);
         PartnerCombo.SelectedItem = null;
         DueDatePicker.SelectedDate = null;
@@ -310,7 +353,6 @@ public partial class OrderDetailsWindow : Window
     {
         if (!_orderId.HasValue)
         {
-            PrepareNewOrder();
             return;
         }
 
@@ -380,15 +422,46 @@ public partial class OrderDetailsWindow : Window
         RestoreOrderLinesGridColumnWidthsDeferred(columnWidths);
     }
 
-    private void Save_Click(object sender, RoutedEventArgs e)
+    private async void Save_Click(object sender, RoutedEventArgs e)
     {
-        if (!TrySaveOrder(showFeedback: false))
-        {
+        if (_saveInProgress || !TryGetHeaderValues(false, out var orderRef, out var type, out var partnerId, out var dueDate, out var comment))
             return;
-        }
 
-        _allowCloseWithoutPrompt = true;
-        Close();
+        _saveInProgress = true;
+        var content = (UIElement)Content;
+        content.IsEnabled = false;
+        SaveStatusText.Text = "Сохранение…";
+        try
+        {
+            bool saved;
+            if (_orderId.HasValue)
+            {
+                var result = await _services.WpfUpdateOrders.UpdateOrderAsync(new WpfUpdateOrderContext(
+                    _orderId.Value, orderRef, type, partnerId, dueDate, OrderStatus.InProgress,
+                    comment, _lines.ToList(), false));
+                saved = ApplyUpdateOrderResult(result, showFeedback: false, reloadAfterPersist: false);
+            }
+            else
+            {
+                saved = TryCreateOrderViaServer(orderRef, type, partnerId, dueDate, comment, showFeedback: false);
+            }
+
+            if (saved)
+            {
+                _allowCloseWithoutPrompt = true;
+                Close();
+            }
+        }
+        catch (Exception ex)
+        {
+            MessageBox.Show(ex.Message, "Заказы", MessageBoxButton.OK, MessageBoxImage.Error);
+        }
+        finally
+        {
+            _saveInProgress = false;
+            content.IsEnabled = true;
+            SaveStatusText.Text = string.Empty;
+        }
     }
 
     private async void ExportMarking_Click(object sender, RoutedEventArgs e)
@@ -401,15 +474,7 @@ public partial class OrderDetailsWindow : Window
 
         if (!_orderId.HasValue || _hasUnsavedChanges)
         {
-            if (!TrySaveOrder(showFeedback: false))
-            {
-                return;
-            }
-        }
-
-        if (!_orderId.HasValue)
-        {
-            MessageBox.Show("Сначала сохраните заказ.", "Маркировка", MessageBoxButton.OK, MessageBoxImage.Information);
+            MessageBox.Show("Сначала сохраните заказ. Excel формируется по сохранённым данным.", "Excel ЧЗ");
             return;
         }
 
@@ -438,7 +503,7 @@ public partial class OrderDetailsWindow : Window
                 return;
             }
 
-            var result = await _services.WpfMarkingApi.TryExportOrderAsync(_orderId.Value).ConfigureAwait(true);
+            var result = await _services.WpfMarkingApi.TryExportOrderAsync(_orderId.Value, selectedLineIds: previewDialog.SelectedLineIds, snapshot: preview.Snapshot).ConfigureAwait(true);
             if (!result.IsSuccess)
             {
                 MessageBox.Show(result.Message, "Маркировка", MessageBoxButton.OK, MessageBoxImage.Warning);
@@ -457,13 +522,19 @@ public partial class OrderDetailsWindow : Window
                 };
                 if (dialog.ShowDialog(this) == true)
                 {
-                    File.WriteAllBytes(dialog.FileName, result.FileBytes);
+                    try { File.WriteAllBytes(dialog.FileName, result.FileBytes); }
+                    catch (Exception ex) when (ex is IOException or UnauthorizedAccessException)
+                    {
+                        MessageBox.Show("Не удалось сохранить файл. Данные не изменены; можно повторить формирование.\n" + ex.Message,
+                            "Excel ЧЗ", MessageBoxButton.OK, MessageBoxImage.Warning);
+                        return;
+                    }
                 }
                 else
                 {
                     MessageBox.Show(
                         "Формирование Excel ЧЗ на сервере завершено, но локальный файл не сохранён. "
-                        + "Повторное формирование безопасно и не создаст новые коды.",
+                        + "Данные не изменены. Можно сформировать файл повторно.",
                         "Маркировка",
                         MessageBoxButton.OK,
                         MessageBoxImage.Information);
@@ -973,19 +1044,7 @@ public partial class OrderDetailsWindow : Window
 
         _services.AppLogger.Info($"Selected production pallet delete for order_id={_orderId.Value}: pallet_ids={string.Join(",", selectedPalletIds)}");
 
-        if (dialog.SelectedRowsHaveMarkingWarning)
-        {
-            var confirmMarking = MessageBox.Show(
-                "Для выбранных PRINTED паллет уже могла быть сформирована ЧЗ/маркировка. После удаления плана старые этикетки и выгрузки нельзя использовать без проверки. Удалить выбранные паллеты?",
-                "Паллеты",
-                MessageBoxButton.YesNo,
-                MessageBoxImage.Warning,
-                MessageBoxResult.No);
-            if (confirmMarking != MessageBoxResult.Yes)
-            {
-                return;
-            }
-        }
+
 
         DeletePalletPlanButton.IsEnabled = false;
         PlanPalletsButton.IsEnabled = false;
@@ -1001,7 +1060,7 @@ public partial class OrderDetailsWindow : Window
 
             var idsText = result.RemovedPalletIds.Count == 0
                 ? string.Empty
-                : $"{Environment.NewLine}Удалены pallet_id: {string.Join(", ", result.RemovedPalletIds)}";
+                : $"{Environment.NewLine}Убраны из текущего плана pallet_id: {string.Join(", ", result.RemovedPalletIds)}";
             if (result.SkippedPalletIds.Count > 0)
             {
                 idsText += $"{Environment.NewLine}Пропущены pallet_id: {string.Join(", ", result.SkippedPalletIds)}";
@@ -1009,8 +1068,8 @@ public partial class OrderDetailsWindow : Window
 
             MessageBox.Show(
                 $"{result.Message}{Environment.NewLine}{Environment.NewLine}" +
-                $"Удалено паллет: {result.RemovedPalletCount}{Environment.NewLine}" +
-                $"Удалено строк выпуска: {result.RemovedLineCount}{idsText}",
+                $"Убрано паллет из плана: {result.RemovedPalletCount}{Environment.NewLine}" +
+                $"Убрано строк из текущего выпуска: {result.RemovedLineCount}{idsText}",
                 "Паллеты",
                 MessageBoxButton.OK,
                 MessageBoxImage.Information);
@@ -1196,12 +1255,16 @@ public partial class OrderDetailsWindow : Window
         IReadOnlyList<OrderLineView>? linesOverride = null)
     {
         var result = UpdateOrderViaServerRaw(orderId, orderRef, type, partnerId, dueDate, comment, linesOverride);
+        return ApplyUpdateOrderResult(result, showFeedback);
+    }
 
+    private bool ApplyUpdateOrderResult(WpfUpdateOrderResult result, bool showFeedback, bool reloadAfterPersist = true)
+    {
         if (!result.IsSuccess)
         {
             if (OrderLineEditPrevalidation.ShouldReloadLineMetricsAfterFailedPersist(false))
             {
-                TryRefreshPersistedOrderLineMetricsFromApi(type);
+                TryRefreshPersistedOrderLineMetricsFromApi(GetSelectedOrderType());
             }
 
             ShowUpdateOrderError(result);
@@ -1216,7 +1279,10 @@ public partial class OrderDetailsWindow : Window
 
         _orderId = result.Response.OrderId;
 
-        ReloadCanonicalOrderStateAfterPersist(_selectedLine?.Id);
+        if (reloadAfterPersist)
+            ReloadCanonicalOrderStateAfterPersist(_selectedLine?.Id);
+        else
+            _hasUnsavedChanges = false;
 
         if (!string.IsNullOrWhiteSpace(result.Message))
         {
@@ -2508,6 +2574,7 @@ public partial class OrderDetailsWindow : Window
 
     private void RefreshLineMetrics()
     {
+        if (_lines.Count == 0) return;
         var type = GetSelectedOrderType();
         if (_orderId.HasValue && !_hasUnsavedChanges && TryRefreshPersistedOrderLineMetricsFromApi(type))
         {
@@ -3365,6 +3432,12 @@ public partial class OrderDetailsWindow : Window
 
     private void OrderDetailsWindow_Closing(object? sender, CancelEventArgs e)
     {
+        if (_saveInProgress && !_allowCloseWithoutPrompt)
+        {
+            e.Cancel = true;
+            return;
+        }
+
         if (_allowCloseWithoutPrompt)
         {
             return;
@@ -3395,63 +3468,6 @@ public partial class OrderDetailsWindow : Window
         }
 
         return TrySaveOrder(showFeedback: true);
-    }
-
-    private string GenerateNextOrderRef()
-    {
-        var max = 0L;
-        const int pageSize = 200;
-        var offset = 0;
-        while (_services.WpfReadApi.TryGetOrdersPage(
-                   includeInternal: true,
-                   search: null,
-                   limit: pageSize,
-                   offset: offset,
-                   includeCancelledMerged: true,
-                   out var apiOrders)
-               && apiOrders.Count > 0)
-        {
-            foreach (var order in apiOrders)
-            {
-                var orderRef = order.OrderRef?.Trim();
-                if (string.IsNullOrWhiteSpace(orderRef) || !IsDigitsOnly(orderRef))
-                {
-                    continue;
-                }
-
-                if (long.TryParse(orderRef, NumberStyles.None, CultureInfo.InvariantCulture, out var value) && value > max)
-                {
-                    max = value;
-                }
-            }
-
-            if (apiOrders.Count < pageSize)
-            {
-                break;
-            }
-
-            offset += apiOrders.Count;
-        }
-
-        return (max + 1).ToString("D3", CultureInfo.InvariantCulture);
-    }
-
-    private static bool IsDigitsOnly(string value)
-    {
-        if (string.IsNullOrEmpty(value))
-        {
-            return false;
-        }
-
-        foreach (var ch in value)
-        {
-            if (!char.IsDigit(ch))
-            {
-                return false;
-            }
-        }
-
-        return true;
     }
 
     private static string FormatQty(double value)

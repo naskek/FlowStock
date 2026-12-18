@@ -528,7 +528,7 @@ SELECT
     }
 
     [Fact]
-    public async Task CorrectFilled_RollsBackCompleteAppliedMarkingSetAndWritesImmutableAudit()
+    public async Task CorrectFilled_PreservesHistoricalMarkingSetThroughCorrectionAndRefill()
     {
         var connectionString = ResolveRequiredPostgresTestConnectionString();
 
@@ -611,10 +611,10 @@ VALUES(
             command.CommandText = @"
 SELECT
     COUNT(*) FILTER (
-        WHERE status = 'Reserved'
-          AND receipt_doc_id IS NULL
-          AND receipt_line_id IS NULL
-          AND applied_at IS NULL),
+        WHERE status = 'Applied'
+          AND receipt_doc_id = @source_prd_doc_id
+          AND receipt_line_id = @source_doc_line_id
+          AND applied_at IS NOT NULL),
     (SELECT COUNT(*)
      FROM production_marking_transition_audit
      WHERE adjustment_id = @adjustment_id
@@ -644,7 +644,7 @@ WHERE marking_order_id = @marking_order_id;
             await using var reader = await command.ExecuteReaderAsync();
             Assert.True(await reader.ReadAsync());
             Assert.Equal(10L, reader.GetInt64(0));
-            Assert.Equal(10L, reader.GetInt64(1));
+            Assert.Equal(0L, reader.GetInt64(1));
         }
 
         var store = new PostgresDataStore(connectionString);
@@ -667,13 +667,13 @@ SELECT COUNT(*)
 FROM marking_code
 WHERE marking_order_id = @marking_order_id
   AND status = 'Applied'
-  AND receipt_doc_id = @replacement_prd_doc_id
+  AND receipt_doc_id = @source_prd_doc_id
   AND receipt_line_id IN (
-      SELECT id FROM doc_lines WHERE doc_id = @replacement_prd_doc_id AND order_line_id = @order_line_id
+      SELECT id FROM doc_lines WHERE doc_id = @source_prd_doc_id AND order_line_id = @order_line_id
   );
 ";
         reapplyCommand.Parameters.AddWithValue("@marking_order_id", markingOrderId);
-        reapplyCommand.Parameters.AddWithValue("@replacement_prd_doc_id", result.ReplacementPrdDocId!.Value);
+        reapplyCommand.Parameters.AddWithValue("@source_prd_doc_id", fixture.SourcePrdDocId);
         reapplyCommand.Parameters.AddWithValue("@order_line_id", fixture.OrderLineId);
         Assert.Equal(10L, Convert.ToInt64(await reapplyCommand.ExecuteScalarAsync()));
     }
@@ -686,7 +686,7 @@ WHERE marking_order_id = @marking_order_id
     [InlineData("UnexpectedLifecycle", false, false)]
     [InlineData("Applied", true, false)]
     [InlineData("Applied", false, true)]
-    public async Task CorrectFilled_DownstreamMarkingStatusOrHiddenTimestampBlocksWholeCorrection(
+    public async Task CorrectFilled_HistoricalMarkingStatusDoesNotBlockCorrection(
         string status,
         bool hasReportedAt,
         bool hasIntroducedAt)
@@ -759,7 +759,7 @@ VALUES(
 
         var service = new ProductionPalletFillingCorrectionService(new PostgresDataStore(connectionString));
         var preview = service.Preview(fixture.Hu);
-        Assert.Contains(
+        Assert.DoesNotContain(
             preview.Blockers,
             blocker => blocker.Code == ProductionPalletFillingCorrectionErrorCodes.MarkingRollbackBlocked);
 
@@ -770,8 +770,8 @@ VALUES(
             ExpectedAction = ProductionPalletFillingCorrectionAction.CorrectFilled,
             ReasonText = "Must be blocked"
         });
-        Assert.False(result.Success);
-        Assert.Equal(ProductionPalletFillingCorrectionErrorCodes.MarkingRollbackBlocked, result.ErrorCode);
+        Assert.True(result.Success);
+        Assert.Null(result.ErrorCode);
 
         await using var verify = new NpgsqlConnection(connectionString);
         await verify.OpenAsync();
@@ -790,7 +790,7 @@ WHERE id = @code_id;
         Assert.Equal(status, reader.GetString(0));
         Assert.Equal(fixture.SourcePrdDocId, reader.GetInt64(1));
         Assert.Equal(fixture.SourceDocLineId, reader.GetInt64(2));
-        Assert.Equal(0L, reader.GetInt64(3));
+        Assert.Equal(1L, reader.GetInt64(3));
     }
 
     [Fact]
@@ -1768,7 +1768,7 @@ WHERE id = @order_id;",
     }
 
     [Fact]
-    public async Task CorrectFilled_ConcurrentMarkingTransition_BlocksWholeRollback()
+    public async Task CorrectFilled_ConcurrentHistoricalMarkingTransitionDoesNotBlockCorrection()
     {
         var connectionString = ResolveRequiredPostgresTestConnectionString();
         await using var fixture = await Fixture.Create(
@@ -1806,17 +1806,9 @@ WHERE id = ANY(@ids);";
                     ExpectedAction = ProductionPalletFillingCorrectionAction.CorrectFilled,
                     ReasonText = "Concurrent marking transition"
                 }));
-        await WaitUntilPostgresSessionWaitsForLock(
-            connectionString,
-            correctionBuilder.ApplicationName!,
-            TimeSpan.FromSeconds(10));
-        await transitionTx.CommitAsync();
         var correction = await correctionTask.WaitAsync(TimeSpan.FromSeconds(10));
-
-        Assert.False(correction.Success);
-        Assert.Equal(
-            ProductionPalletFillingCorrectionErrorCodes.MarkingRollbackBlocked,
-            correction.ErrorCode);
+        Assert.True(correction.Success, correction.Message);
+        await transitionTx.CommitAsync();
         await using var verify = new NpgsqlConnection(connectionString);
         await verify.OpenAsync();
         await using var command = verify.CreateCommand();
@@ -1830,7 +1822,7 @@ SELECT
         await using var reader = await command.ExecuteReaderAsync();
         Assert.True(await reader.ReadAsync());
         Assert.Equal(10L, reader.GetInt64(0));
-        Assert.Equal(0L, reader.GetInt64(1));
+        Assert.Equal(1L, reader.GetInt64(1));
     }
 
     [Fact]
@@ -2017,6 +2009,440 @@ WHERE production_pallet_id IN (
         Assert.Equal(
             ProductionPalletFillingCorrectionErrorCodes.CorrectionStateChanged,
             result.ErrorCode);
+    }
+
+    [Fact]
+    public async Task InternalOrder_CorrectedFiveOfThirteenPallets_StaysInProgressAndOffersReplacementHusForNewCustomerOrder()
+    {
+        var connectionString = ResolveRequiredPostgresTestConnectionString();
+        var prefix = $"COR-ORDER-STATUS-{Guid.NewGuid():N}";
+        await using var fixture = await Fixture.Create(connectionString, $"{prefix}-partial");
+        var store = new PostgresDataStore(connectionString);
+
+        // One 10-unit source and twelve 5-unit pallets: 70 units, 13 pallets.
+        await using (var connection = new NpgsqlConnection(connectionString))
+        {
+            await connection.OpenAsync();
+            await Fixture.Execute(connection,
+                @"UPDATE order_lines SET qty_ordered = 70 WHERE id = @line_id;
+UPDATE production_pallets SET printed_at = created_at WHERE id = @pallet_id;",
+                ("@line_id", fixture.OrderLineId), ("@pallet_id", fixture.SourcePalletId));
+        }
+
+        var fillClose = new ProductionFillCloseService(
+            store,
+            new DocumentService(store),
+            new FlowStockLedgerFlowOptions { ProductionAutoCloseOnFill = true });
+        var production = new ProductionPalletService(store, fillClose);
+        var correction = new ProductionPalletFillingCorrectionService(store);
+
+        async Task<string> AddFilledPallet()
+        {
+            var docId = await fixture.CreateTargetPrd("PRINTED", 0, false);
+            var pallet = store.GetProductionPalletsByDoc(docId).Single();
+            await using (var connection = new NpgsqlConnection(connectionString))
+            {
+                await connection.OpenAsync();
+                await Fixture.Execute(connection,
+                    "UPDATE production_pallets SET printed_at = created_at WHERE id = @id;",
+                    ("@id", pallet.Id));
+            }
+            var fill = production.Fill(pallet.HuCode, "integration-test", fixture.OrderId, docId);
+            Assert.True(fill.Success, fill.ErrorMessage);
+            Assert.True(fill.PrdAutoClosed);
+            return pallet.HuCode;
+        }
+
+        var erroneousHus = new List<string> { fixture.Hu };
+        for (var index = 0; index < 4; index++)
+            erroneousHus.Add(await AddFilledPallet());
+
+        var replacementIds = new List<long>();
+        foreach (var hu in erroneousHus)
+        {
+            var result = correction.Confirm(new ProductionPalletFillingCorrectionConfirmRequest
+            {
+                RequestId = Guid.NewGuid().ToString(),
+                HuCode = hu,
+                ExpectedAction = ProductionPalletFillingCorrectionAction.CorrectFilled,
+                ReasonText = "Incorrect fill"
+            });
+            Assert.True(result.Success, $"{result.ErrorCode}: {result.Message}");
+            replacementIds.Add(result.ReplacementPalletId!.Value);
+            Assert.Equal(ProductionPalletStatus.Printed, store.GetProductionPalletByHu(hu)!.Status);
+        }
+
+        for (var index = 0; index < 8; index++)
+            await AddFilledPallet();
+
+        // The old positive PRDs still total 70 units, but only 40 are produced.
+        // Another completed, newer order with the same query prefix proves sorting
+        // is fixed before LIMIT/OFFSET, not only in the returned page.
+        await using var completedFixture = await Fixture.Create(connectionString, $"{prefix}-complete");
+        new OrderService(store).RefreshPersistedStatus(completedFixture.OrderId);
+
+        await using (var connection = new NpgsqlConnection(connectionString))
+        {
+            await connection.OpenAsync();
+            Assert.Equal(1L, await Fixture.Scalar(connection,
+                "SELECT COUNT(*) FROM orders WHERE id = @id AND status = 'IN_PROGRESS';",
+                ("@id", fixture.OrderId)));
+        }
+
+        void AssertActive(Order order)
+        {
+            Assert.Equal(OrderStatus.InProgress, order.Status);
+            Assert.Null(order.ShippedAt);
+            Assert.True(order.NeedsProductionPalletPlan);
+            Assert.Equal(13, order.PlannedPalletCount);
+            Assert.Equal(8, order.FilledPalletCount);
+        }
+
+        AssertActive(store.GetOrder(fixture.OrderId)!);
+        AssertActive(store.GetOrders().Single(order => order.Id == fixture.OrderId));
+        AssertActive(store.GetOrdersByIds(new[] { fixture.OrderId }).Single());
+        var firstPage = store.GetOrdersPage(true, prefix, 1, 0).Single();
+        Assert.Equal(fixture.OrderId, firstPage.Id);
+        AssertActive(firstPage);
+        Assert.Equal(completedFixture.OrderId, store.GetOrdersPage(true, prefix, 1, 1).Single().Id);
+        AssertActive(store.GetOperationOrderCandidates(DocType.ProductionReceipt, prefix, 10).Single());
+        Assert.Contains(production.GetFillingOrders(), row => row.OrderId == fixture.OrderId);
+        var metrics = store.GetOrderListMetrics(new[] { fixture.OrderId })[fixture.OrderId];
+        Assert.True(metrics.HasReceiptRemaining);
+        Assert.Equal(13, metrics.PalletSummary.PlannedPalletCount);
+        Assert.Equal(8, metrics.PalletSummary.FilledPalletCount);
+
+        // HTTP single-order and batch mapping rebuild the operational pallet summary
+        // through ProductionPalletService, independently of SQL order projections.
+        void AssertOperationalSummary(ProductionPalletSummary summary)
+        {
+            Assert.Equal(13, summary.PlannedPalletCount);
+            Assert.Equal(8, summary.FilledPalletCount);
+            Assert.Equal(5, summary.RemainingPalletCount);
+            Assert.Equal(70d, summary.PlannedQty, 6);
+            Assert.Equal(40d, summary.FilledQty, 6);
+            Assert.Equal(30d, summary.RemainingQty, 6);
+        }
+
+        AssertOperationalSummary(ProductionPalletService.BuildOrderOwnedPalletSummary(store, fixture.OrderId));
+        AssertOperationalSummary(store.GetOrderOwnedProductionPalletSummaries(new[] { fixture.OrderId })[fixture.OrderId]);
+        var context = production.GetFillingContext(fixture.OrderId);
+        AssertOperationalSummary(context.Document.Summary);
+        Assert.Equal(13, context.Document.Pallets.Count);
+        Assert.DoesNotContain(context.Document.Pallets, pallet => pallet.Status == ProductionPalletStatus.Corrected);
+
+        Assert.Equal(40d,
+            new OrderService(store).GetOrderLineViews(fixture.OrderId).Single().QtyProduced, 6);
+
+        // A new customer order for 70 units: 40 available as stock and 30 still
+        // expected from the corrected INTERNAL order. Preview must offer the
+        // five current replacements, not the historical source identities.
+        await using (var connection = new NpgsqlConnection(connectionString))
+        {
+            await connection.OpenAsync();
+            var customerId = await Fixture.Scalar(connection, @"
+INSERT INTO orders(order_ref, order_type, status, created_at)
+VALUES (@ref, 'CUSTOMER', 'IN_PROGRESS', @now) RETURNING id;",
+                ("@ref", $"{prefix}-customer"), ("@now", DateTime.Now.ToString("O")));
+            try
+            {
+                await Fixture.Execute(connection, @"
+INSERT INTO order_lines(order_id, item_id, qty_ordered, production_purpose)
+VALUES (@id, @item_id, 70, 'CUSTOMER_ORDER');",
+                    ("@id", customerId), ("@item_id", fixture.ItemId));
+                var preview = production.GetCustomerPrePlanCoveragePreview(customerId);
+                var warning = Assert.Single(preview.Lines.Where(line => line.InternalOrderId == fixture.OrderId));
+                Assert.Equal(30d, warning.ExpectedQty, 6);
+                Assert.Equal(replacementIds.Order().ToArray(),
+                    preview.InternalPlannedHuCandidates
+                        .Where(candidate => candidate.SourceOrderId == fixture.OrderId)
+                        .Select(candidate => candidate.ProductionPalletId).Order().ToArray());
+            }
+            finally
+            {
+                await Fixture.Execute(connection,
+                    "DELETE FROM order_lines WHERE order_id = @id; DELETE FROM orders WHERE id = @id;",
+                    ("@id", customerId));
+            }
+        }
+
+        foreach (var hu in erroneousHus)
+        {
+            var replacement = store.GetProductionPalletByHu(hu)!;
+            var fill = production.Fill(hu, "integration-test", fixture.OrderId, replacement.PrdDocId);
+            Assert.True(fill.Success, fill.ErrorMessage);
+            Assert.True(fill.PrdAutoClosed);
+        }
+
+        var finished = store.GetOrder(fixture.OrderId)!;
+        Assert.Equal(OrderStatus.Shipped, finished.Status);
+        Assert.NotNull(finished.ShippedAt);
+        Assert.False(finished.NeedsProductionPalletPlan);
+        Assert.Equal(13, finished.FilledPalletCount);
+        Assert.Equal(13, finished.PlannedPalletCount);
+        var finishedSummary = ProductionPalletService.BuildOrderOwnedPalletSummary(store, fixture.OrderId);
+        Assert.Equal(13, finishedSummary.PlannedPalletCount);
+        Assert.Equal(13, finishedSummary.FilledPalletCount);
+        Assert.Equal(0, finishedSummary.RemainingPalletCount);
+        Assert.Equal(70d,
+            new OrderService(store).GetOrderLineViews(fixture.OrderId).Single().QtyProduced, 6);
+        Assert.DoesNotContain(store.GetOperationOrderCandidates(DocType.ProductionReceipt, prefix, 10),
+            order => order.Id == fixture.OrderId);
+        Assert.DoesNotContain(production.GetFillingOrders(), row => row.OrderId == fixture.OrderId);
+
+        // A second correction must reopen the order again even though the
+        // historical gross document sum exceeds demand.
+        var again = correction.Confirm(new ProductionPalletFillingCorrectionConfirmRequest
+        {
+            RequestId = Guid.NewGuid().ToString(),
+            HuCode = fixture.Hu,
+            ExpectedAction = ProductionPalletFillingCorrectionAction.CorrectFilled,
+            ReasonText = "Repeat correction"
+        });
+        Assert.True(again.Success, $"{again.ErrorCode}: {again.Message}");
+        var reopened = store.GetOrdersPage(true, prefix, 1, 0).Single();
+        Assert.Equal(fixture.OrderId, reopened.Id);
+        Assert.Equal(OrderStatus.InProgress, reopened.Status);
+        Assert.Null(reopened.ShippedAt);
+        Assert.Equal(13, reopened.PlannedPalletCount);
+        Assert.Equal(12, reopened.FilledPalletCount);
+    }
+
+    [Fact]
+    public async Task InternalPlanAdoptionLockScope_MatchesCanonicalEffectiveStatuses_WithoutUnpagedRead()
+    {
+        var connectionString = ResolveRequiredPostgresTestConnectionString();
+        var prefix = $"LOCK-SCOPE-{Guid.NewGuid():N}";
+        await using var completed = await Fixture.Create(connectionString, prefix);
+        await using var connection = new NpgsqlConnection(connectionString);
+        await connection.OpenAsync();
+        var extraPrefix = prefix + "-extra-";
+
+        async Task<long> InsertOrder(string suffix, string type, string status, bool addDemand = false)
+        {
+            var id = await Fixture.Scalar(connection, @"
+INSERT INTO orders(order_ref, order_type, status, created_at)
+VALUES (@ref, @type, @status, @now) RETURNING id;",
+                ("@ref", extraPrefix + suffix), ("@type", type), ("@status", status),
+                ("@now", DateTime.Now.ToString("O")));
+            if (addDemand)
+            {
+                await Fixture.Execute(connection, @"
+INSERT INTO order_lines(order_id, item_id, qty_ordered, production_purpose)
+VALUES (@id, @item_id, 10, 'INTERNAL_STOCK');",
+                    ("@id", id), ("@item_id", completed.ItemId));
+            }
+
+            return id;
+        }
+
+        try
+        {
+            var draft = await InsertOrder("draft", "INTERNAL", "DRAFT");
+            var inProgress = await InsertOrder("in-progress", "INTERNAL", "IN_PROGRESS", addDemand: true);
+            var reopened = await InsertOrder("reopened", "INTERNAL", "SHIPPED", addDemand: true);
+            var cancelled = await InsertOrder("cancelled", "INTERNAL", "CANCELLED", addDemand: true);
+            var merged = await InsertOrder("merged", "INTERNAL", "MERGED", addDemand: true);
+            var legacyInternal = await InsertOrder("legacy", " internal ", "DRAFT");
+            var customer = await InsertOrder("customer", "CUSTOMER", "DRAFT");
+            await Fixture.Execute(connection, @"
+WITH backlog AS (
+    INSERT INTO orders(order_ref, order_type, status, created_at)
+    SELECT @prefix || 'customer-' || n, 'CUSTOMER', 'IN_PROGRESS', '2042-01-01T00:00:00'
+    FROM generate_series(1, 128) n RETURNING id
+)
+INSERT INTO order_lines(order_id, item_id, qty_ordered, production_purpose)
+SELECT id, @item_id, 10, 'CUSTOMER_ORDER' FROM backlog;",
+                ("@prefix", extraPrefix), ("@item_id", completed.ItemId));
+
+            var diagnostics = new List<PostgresDataStore.OrderSqlDiagnostics>();
+            var store = new PostgresDataStore(connectionString, diagnostics.Add);
+            Assert.Equal(OrderStatus.Shipped, store.GetOrder(completed.OrderId)!.Status);
+            Assert.Equal(OrderStatus.InProgress, store.GetOrder(reopened)!.Status);
+
+            var expected = store.GetOrders()
+                .Where(order => order.Type == OrderType.Internal
+                    && order.Status is OrderStatus.Draft or OrderStatus.InProgress)
+                .Select(order => order.Id)
+                .Distinct()
+                .OrderBy(id => id)
+                .ToArray();
+
+            using var scope = store.BeginOrderListSqlDiagnostics("adoption-lock-scope", queryPresent: false);
+            var actual = store.GetOpenInternalOrderIdsForPlanning();
+            Assert.Equal(expected, actual.ToArray());
+            Assert.Contains(draft, actual);
+            Assert.Contains(inProgress, actual);
+            Assert.Contains(reopened, actual);
+            Assert.Contains(legacyInternal, actual);
+            Assert.DoesNotContain(completed.OrderId, actual);
+            Assert.DoesNotContain(cancelled, actual);
+            Assert.DoesNotContain(merged, actual);
+            Assert.DoesNotContain(customer, actual);
+            Assert.DoesNotContain(diagnostics, entry => entry.CommandRole == "orders_unpaged_read");
+        }
+        finally
+        {
+            await Fixture.Execute(connection, @"
+DELETE FROM order_lines WHERE order_id IN (SELECT id FROM orders WHERE order_ref LIKE @prefix);
+DELETE FROM orders WHERE order_ref LIKE @prefix;",
+                ("@prefix", extraPrefix + "%"));
+        }
+    }
+
+    [Theory]
+    [InlineData(false, false)]
+    [InlineData(true, false)]
+    [InlineData(false, true)]
+    [InlineData(true, true)]
+    public async Task AdoptLastCorrectedHu_PreservesHistoricalDraftAndCorrection(bool resetPartial, bool legacyMode)
+    {
+        var connectionString = ResolveRequiredPostgresTestConnectionString();
+        var prefix = $"COR-ADOPT-{Guid.NewGuid():N}";
+        await using var filled = resetPartial ? null : await Fixture.Create(connectionString, prefix);
+        await using var partial = resetPartial ? await PartialFixture.Create(connectionString, prefix) : null;
+        var sourceOrderId = filled?.OrderId ?? partial!.OrderId;
+        var hu = filled?.Hu ?? partial!.Hu;
+        var itemIds = resetPartial ? partial!.ItemIds : new[] { filled!.ItemId };
+        var diagnostics = new List<PostgresDataStore.OrderSqlDiagnostics>();
+        var store = new PostgresDataStore(connectionString, diagnostics.Add);
+        var requestId = Guid.NewGuid();
+        var correction = new ProductionPalletFillingCorrectionService(store).Confirm(
+            new ProductionPalletFillingCorrectionConfirmRequest
+            {
+                RequestId = requestId.ToString(),
+                HuCode = hu,
+                ExpectedAction = resetPartial
+                    ? ProductionPalletFillingCorrectionAction.ResetPartial
+                    : ProductionPalletFillingCorrectionAction.CorrectFilled,
+                ReasonText = "Incorrect fill before adoption"
+            });
+        Assert.True(correction.Success, $"{correction.ErrorCode}: {correction.Message}");
+        var historicalDocId = resetPartial ? partial!.PrdDocId : correction.ReplacementPrdDocId!.Value;
+        var palletId = resetPartial ? partial!.PalletId : correction.ReplacementPalletId!.Value;
+        Assert.Equal(palletId, Assert.Single(store.GetProductionPalletsByDoc(historicalDocId)).Id);
+        Assert.True(store.HasFillingAdjustmentDocReference(historicalDocId));
+        if (!resetPartial)
+        {
+            Assert.True(store.HasFillingAdjustmentDocReference(filled!.SourcePrdDocId));
+            Assert.True(store.HasFillingAdjustmentDocReference(correction.CorDocId!.Value));
+        }
+
+        var historyBefore = System.Text.Json.JsonSerializer.Serialize(store.GetFillingCorrectionHistory(hu));
+        var adjustmentBefore = System.Text.Json.JsonSerializer.Serialize(store.GetFillingAdjustment(requestId));
+        var sourceLineIdsBefore = store.GetOrderLines(sourceOrderId).Select(line => line.Id).Order().ToArray();
+        Assert.NotEmpty(sourceLineIdsBefore);
+        Assert.All(sourceLineIdsBefore, id => Assert.True(store.HasFillingAdjustmentOrderLineReference(id)));
+        var ledgerBefore = store.GetLedgerEntriesForHu(hu)
+            .Select(row => (row.DocId, row.ItemId, row.LocationId, row.QtyDelta)).OrderBy(row => row.DocId).ToArray();
+        Assert.Equal(resetPartial ? 0 : 2, ledgerBefore.Length);
+
+        await using var connection = new NpgsqlConnection(connectionString);
+        await connection.OpenAsync();
+        async Task<string> SnapshotAdjustmentLines()
+        {
+            await using var command = connection.CreateCommand();
+            command.CommandText = @"
+SELECT COALESCE(jsonb_agg(to_jsonb(al) ORDER BY al.id), '[]'::jsonb)::text
+FROM production_pallet_filling_adjustment_lines al
+JOIN production_pallet_filling_adjustments a ON a.id = al.adjustment_id
+WHERE a.request_id = @request_id;";
+            command.Parameters.AddWithValue("@request_id", requestId);
+            return (string)(await command.ExecuteScalarAsync())!;
+        }
+        var adjustmentLinesBefore = await SnapshotAdjustmentLines();
+        Assert.NotEqual("[]", adjustmentLinesBefore);
+
+        var customerId = await Fixture.Scalar(connection, @"
+INSERT INTO orders(order_ref, order_type, status, created_at)
+VALUES (@ref, 'CUSTOMER', 'IN_PROGRESS', @now) RETURNING id;",
+            ("@ref", $"{prefix}-customer"), ("@now", DateTime.Now.ToString("O")));
+        try
+        {
+            foreach (var itemId in itemIds)
+            {
+                await Fixture.Execute(connection, @"
+INSERT INTO order_lines(order_id, item_id, qty_ordered, production_purpose, production_pallet_group)
+VALUES (@id, @item_id, @qty, 'CUSTOMER_ORDER', @group);",
+                    ("@id", customerId), ("@item_id", itemId), ("@qty", resetPartial ? 5d : 10d),
+                    ("@group", resetPartial ? prefix : (object)DBNull.Value));
+            }
+            var production = new ProductionPalletService(store);
+            var preview = production.GetCustomerPrePlanCoveragePreview(customerId);
+            Assert.Contains(preview.InternalPlannedHuCandidates,
+                candidate => candidate.ProductionPalletId == palletId);
+
+            ProductionPalletOrderPlanResult result;
+            using (store.BeginOrderListSqlDiagnostics("adoption-plan", queryPresent: false))
+            {
+                result = legacyMode
+                    ? production.PlanOrder(customerId, ProductionPalletPlanMode.AdoptInternalThenPlan)
+                    : production.PlanOrderApplySelectedCoverageThenPlan(customerId,
+                        new ProductionPalletSelectedCoveragePlanRequest
+                        {
+                            SelectedInternalProductionPalletIds = new[] { palletId }
+                        });
+            }
+            Assert.DoesNotContain(diagnostics, entry => entry.CommandRole == "orders_unpaged_read");
+            Assert.Equal(1, result.AdoptedPalletCount);
+            Assert.Equal(10d, result.AdoptedQty, 6);
+            Assert.Equal(0, result.NewlyPlannedPalletCount);
+            var moved = store.GetProductionPalletByHu(hu)!;
+            Assert.Equal(palletId, moved.Id);
+            Assert.Equal(customerId, moved.OrderId);
+            Assert.NotEqual(historicalDocId, moved.PrdDocId);
+            Assert.Equal(10d, moved.PlannedQty, 6);
+            var sourceLinesAfter = store.GetOrderLines(sourceOrderId);
+            Assert.Equal(sourceLineIdsBefore, sourceLinesAfter.Select(line => line.Id).Order().ToArray());
+            Assert.All(sourceLinesAfter, line => Assert.Equal(0d, line.QtyOrdered, 6));
+            Assert.Equal(adjustmentLinesBefore, await SnapshotAdjustmentLines());
+            Assert.Single(store.GetOrderCoverageTransfersByTargetOrder(customerId));
+            if (resetPartial)
+                Assert.Equal(OrderStatus.Merged, store.GetOrder(sourceOrderId)!.Status);
+
+            Assert.Equal(DocStatus.Draft, store.GetDoc(historicalDocId)!.Status);
+            Assert.Empty(store.GetProductionPalletsByDoc(historicalDocId));
+            Assert.Empty(store.GetDocLines(historicalDocId));
+            Assert.Equal(0, store.CountLedgerEntriesByDocId(historicalDocId));
+            Assert.Equal(historyBefore, System.Text.Json.JsonSerializer.Serialize(store.GetFillingCorrectionHistory(hu)));
+            Assert.Equal(adjustmentBefore, System.Text.Json.JsonSerializer.Serialize(store.GetFillingAdjustment(requestId)));
+            Assert.Equal(ledgerBefore, store.GetLedgerEntriesForHu(hu)
+                .Select(row => (row.DocId, row.ItemId, row.LocationId, row.QtyDelta)).OrderBy(row => row.DocId).ToArray());
+
+            var cleanup = EmptyDraftProductionReceiptCleanup.TryDeleteEmptyDraftProductionReceiptIfSafe(
+                store, sourceOrderId, historicalDocId);
+            Assert.False(cleanup.Deleted);
+            Assert.Equal("HAS_FILLING_ADJUSTMENT_HISTORY", cleanup.SkipReasonCode);
+
+            var unreferencedDocId = store.AddDoc(new Doc
+            {
+                DocRef = $"{prefix}-empty",
+                Type = DocType.ProductionReceipt,
+                Status = DocStatus.Draft,
+                CreatedAt = DateTime.Now,
+                OrderId = sourceOrderId,
+                OrderRef = store.GetOrder(sourceOrderId)!.OrderRef
+            });
+            Assert.False(store.HasFillingAdjustmentDocReference(unreferencedDocId));
+            Assert.True(EmptyDraftProductionReceiptCleanup.TryDeleteEmptyDraftProductionReceiptIfSafe(
+                store, sourceOrderId, unreferencedDocId).Deleted);
+            Assert.Null(store.GetDoc(unreferencedDocId));
+        }
+        finally
+        {
+            // The test's moved HU now belongs to the customer, while the correction retains
+            // its source history. Remove only this fixture's rows before disposing the source.
+            await Fixture.Execute(connection, @"
+DELETE FROM production_pallet_filling_adjustments WHERE request_id = @request_id;
+DELETE FROM order_coverage_transfers WHERE target_order_id = @id AND source_order_id = @source;
+DELETE FROM production_pallet_lines WHERE production_pallet_id IN (SELECT id FROM production_pallets WHERE order_id = @id);
+DELETE FROM production_pallets WHERE order_id = @id;
+DELETE FROM doc_lines WHERE doc_id IN (SELECT id FROM docs WHERE order_id = @id);
+DELETE FROM docs WHERE order_id = @id;
+DELETE FROM order_lines WHERE order_id = @id;
+DELETE FROM orders WHERE id = @id;",
+                ("@request_id", requestId), ("@id", customerId), ("@source", sourceOrderId));
+        }
     }
 
     [Fact]

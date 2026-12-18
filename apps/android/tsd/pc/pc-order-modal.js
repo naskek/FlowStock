@@ -138,6 +138,7 @@
     }
     applyOrderModalContentUpdates(modal, getOrderModalContentUpdates(order, lines, expandedOrderLineIds));
     bindOrderLineExpansion(modal, order, lines, expandedOrderLineIds);
+    renderPartialOutboundPermission(modal, order);
   }
 
   function createOrderModalRefreshHandler(modal, order) {
@@ -151,6 +152,9 @@
       if (refreshInFlight) {
         return Promise.resolve();
       }
+      var controller = openOrderModalController;
+      if (controller && controller.permissionBusy) return Promise.resolve();
+      var generation = controller ? controller.permissionGeneration : 0;
 
       refreshInFlight = true;
       return loadOrderModalData(order)
@@ -159,12 +163,17 @@
             clearOpenOrderModalController();
             return;
           }
+          if (controller && generation !== controller.permissionGeneration) return;
 
           var freshOrder = payload && payload.order ? payload.order : order;
           if (freshOrder && freshOrder !== order) {
             Object.keys(freshOrder).forEach(function (key) {
               order[key] = freshOrder[key];
             });
+          }
+          if (controller) {
+            controller.permissionLoaded = true;
+            controller.permissionMessage = "";
           }
 
           populateOrderModalContent(modal, order, payload.lines);
@@ -176,6 +185,11 @@
           var wrap = modal.querySelector("#orderLinesWrap");
           if (wrap) {
             wrap.textContent = "Ошибка загрузки строк.";
+          }
+          if (controller && controller === openOrderModalController &&
+              generation === controller.permissionGeneration && !controller.permissionLoaded) {
+            if (!controller.permissionMessage) controller.permissionMessage = "Не удалось загрузить разрешение. Обновите заказ.";
+            renderPartialOutboundPermission(modal, order);
           }
         })
         .finally(function () {
@@ -460,6 +474,95 @@
     );
   }
 
+  function permissionState(order) {
+    var status = String(order && order.order_status || "").toUpperCase();
+    var visible = !!(order && Number(order.id) > 0 && !order.is_pending_confirmation &&
+      String(order.order_type || "").toUpperCase() === "CUSTOMER" &&
+      deps.hasCapability && deps.hasCapability("ManagePartialOutbound"));
+    var active = status === "IN_PROGRESS" || status === "ACCEPTED";
+    return { visible: visible, active: active, checked: active && order.allow_partial_outbound === true };
+  }
+
+  function renderPartialOutboundPermission(modal, order) {
+    var wrap = modal.querySelector("#partialOutboundPermissionWrap");
+    if (!wrap) return;
+    var state = permissionState(order);
+    var controller = openOrderModalController;
+    var summary = modal.querySelector("#partialOutboundPermissionSummary");
+    if (summary) {
+      var summaryText = !state.visible ? "" :
+        controller && controller.permissionBusy ? "Частичная отгрузка: сохранение…" :
+        !controller || !controller.permissionLoaded ?
+          (controller && controller.permissionMessage ? "Частичная отгрузка: проверьте состояние" : "Частичная отгрузка: загрузка…") :
+        !state.active ? "Частичная отгрузка: недоступна" :
+        state.checked ? "Частичная отгрузка: разрешена" : "Частичная отгрузка: выключена";
+      if (summary.textContent !== summaryText) summary.textContent = summaryText;
+    }
+    wrap.innerHTML = state.visible
+      ? '<label class="pc-partial-outbound-permission">' +
+        '<span>Частичная отгрузка</span>' +
+        '<input type="checkbox" role="switch" id="partialOutboundPermission" aria-label="Разрешить отгрузку готовых паллет до полной готовности заказа" title="Разрешить отгрузку готовых паллет до полной готовности заказа"></label>' +
+        '<div class="pc-status" role="status" id="partialOutboundPermissionStatus"></div>'
+      : "";
+    var checkbox = wrap.querySelector("#partialOutboundPermission");
+    if (!checkbox) return;
+    checkbox.checked = state.checked;
+    checkbox.disabled = !state.active || !controller || !controller.permissionLoaded || controller.permissionBusy;
+    var statusEl = wrap.querySelector("#partialOutboundPermissionStatus");
+    statusEl.textContent = controller && controller.permissionMessage ||
+      (!controller || !controller.permissionLoaded ? "Загрузка разрешения…" :
+        !state.active ? "Доступно только для активного сохранённого заказа." : "Изменение сохраняется сразу.");
+    checkbox.addEventListener("change", function () {
+      changePartialOutboundPermission(modal, order, checkbox.checked);
+    });
+  }
+
+  function changePartialOutboundPermission(modal, order, requestedValue) {
+    var controller = openOrderModalController;
+    var state = permissionState(order);
+    if (!controller || controller.modal !== modal || controller.permissionBusy ||
+        !controller.permissionLoaded || !state.visible || !state.active) return Promise.resolve();
+    if (requestedValue && !window.confirm("Разрешить отгрузку готовых паллет до полной готовности заказа?")) {
+      renderPartialOutboundPermission(modal, order);
+      return Promise.resolve();
+    }
+    controller.permissionBusy = true;
+    controller.permissionGeneration += 1;
+    controller.permissionMessage = "Сохранение…";
+    renderPartialOutboundPermission(modal, order);
+    return fetchJson("/api/orders/" + encodeURIComponent(order.id) + "/partial-outbound-permission", {
+      method: "PUT",
+      headers: { "Content-Type": "application/json" },
+      body: JSON.stringify({ allow_partial_outbound: requestedValue }),
+    }).then(function (result) {
+      if (!result || result.ok !== true || Number(result.order_id) !== Number(order.id) ||
+          typeof result.allow_partial_outbound !== "boolean" || !result.status) {
+        throw new Error("INVALID_RESPONSE");
+      }
+      order.allow_partial_outbound = result.allow_partial_outbound;
+      order.order_status = result.status;
+      controller.permissionMessage = result.allow_partial_outbound ? "Ранняя отгрузка разрешена." : "Ранняя отгрузка отключена.";
+    }).catch(function (error) {
+      controller.permissionLoaded = false;
+      controller.permissionMessage = "Не удалось сохранить. Обновите заказ, чтобы проверить фактическое значение.";
+      var code = error && (error.error || error.message);
+      if ((code === "INVALID_SESSION" || (error && error.status === 401)) && deps.onSessionInvalid) {
+        deps.onSessionInvalid();
+        controller.close();
+      } else if (code === "ADMIN_REQUIRED") {
+        controller.permissionMessage = "Доступ администратора отозван.";
+        if (deps.refreshSession) {
+          return Promise.resolve(deps.refreshSession()).then(function () {
+            if (modal.isConnected) renderPartialOutboundPermission(modal, order);
+          }, function () { controller.close(); });
+        }
+      }
+    }).finally(function () {
+      controller.permissionBusy = false;
+      if (modal.isConnected) renderPartialOutboundPermission(modal, order);
+    });
+  }
+
   function submitPendingOrderAction(order, action) {
     var requestId = Number(order && order.request_id) || 0;
     var normalizedAction = String(action || "").trim().toLowerCase();
@@ -473,6 +576,64 @@
     );
   }
 
+  function renderExcelPreview(preview) {
+    var lines = Array.isArray(preview.lines) ? preview.lines : [];
+    return '<table class="pc-table"><thead><tr><th>Выбрать</th><th>Товар</th><th>GTIN</th><th>Кол-во</th></tr></thead><tbody>' +
+      lines.map(function (line) {
+        return '<tr><td><input type="checkbox" data-excel-line="' + Number(line.order_line_id) + '" checked></td><td>' +
+          escapeHtml(line.item_name) + '</td><td>' + escapeHtml(line.gtin) + '</td><td>' +
+          escapeHtml(String(line.qty)) + '</td></tr>';
+      }).join('') + '</tbody></table>' +
+      '<button type="button" class="btn primary-btn" data-excel-confirm>Скачать Excel</button> ' +
+      '<button type="button" class="btn btn-outline" data-excel-cancel>Отмена</button>';
+  }
+
+  function bindExcelExport(modal, order) {
+    var button = modal.querySelector('#orderExcelBtn');
+    var previewArea = modal.querySelector('#orderExcelPreview');
+    var status = modal.querySelector('#orderExcelStatus');
+    if (!button || !previewArea || !status) return;
+    var baseUrl = '/api/orders/' + encodeURIComponent(order.id) + '/marking/';
+    button.addEventListener('click', function () {
+      button.disabled = true;
+      status.textContent = 'Загрузка предпросмотра...';
+      fetchJson(baseUrl + 'preview').then(function (preview) {
+        if (!modal.isConnected) return;
+        status.textContent = preview.lines && preview.lines.length ? '' : 'Нет строк для Excel ЧЗ.';
+        if (!preview.lines || !preview.lines.length) return;
+        previewArea.innerHTML = renderExcelPreview(preview);
+        previewArea.querySelector('[data-excel-cancel]').addEventListener('click', function () { previewArea.innerHTML = ''; });
+        var confirm = previewArea.querySelector('[data-excel-confirm]');
+        confirm.addEventListener('click', function () {
+          var ids = Array.prototype.filter.call(previewArea.querySelectorAll('[data-excel-line]'), function (box) {
+            return box.checked;
+          }).map(function (box) { return Number(box.getAttribute('data-excel-line')); });
+          if (!ids.length) { status.textContent = 'Выберите хотя бы одну строку.'; return; }
+          confirm.disabled = true;
+          status.textContent = 'Формирование Excel...';
+          fetch(baseUrl + 'export', {
+            method: 'POST', credentials: 'same-origin', headers: { 'Content-Type': 'application/json' },
+            body: JSON.stringify({ selected_line_ids: ids, snapshot: preview.snapshot })
+          }).then(function (response) {
+            if (!response.ok) return response.json().then(function (payload) { throw new Error(payload.error || payload.message || 'Ошибка Excel'); });
+            return response.blob();
+          }).then(function (blob) {
+            if (!modal.isConnected) return;
+            var url = URL.createObjectURL(blob);
+            var link = document.createElement('a');
+            link.href = url; link.download = 'chestny_znak_order_' + Number(order.id) + '.xlsx';
+            document.body.appendChild(link); link.click(); document.body.removeChild(link);
+            setTimeout(function () { URL.revokeObjectURL(url); }, 1000);
+            status.textContent = 'Excel сформирован. Данные не изменены.';
+          }).catch(function (error) {
+            status.textContent = error.message + ' Данные не изменены; можно повторить запрос.';
+          }).then(function () { confirm.disabled = false; });
+        });
+      }).catch(function (error) { status.textContent = error.message; })
+        .then(function () { button.disabled = false; });
+    });
+  }
+
   function openOrderModal(order, onSubmitted) {
     var isPending = order && order.is_pending_confirmation;
     var canManage = canManagePendingOrder(order);
@@ -480,13 +641,15 @@
     var modal = document.createElement("div");
     modal.className = "pc-modal";
     modal.innerHTML =
-      '<div class="pc-modal-card pc-order-modal-card">' +
+      '<div class="pc-modal-card pc-order-modal-card pc-order-details-card">' +
       '  <div class="pc-modal-header">' +
       '    <div class="pc-modal-title">Заказ ' +
       escapeHtml(order.order_ref || "-") +
       ' <span id="orderReadinessBadge"></span></div>' +
       '    <button class="btn btn-outline" type="button" id="modalCloseBtn">Закрыть</button>' +
       "  </div>" +
+      '  <div class="pc-order-details-overview">' +
+      '    <div class="pc-order-details-meta">' +
       '  <div class="pc-status">Тип: ' +
       escapeHtml(getOrderTypeLabel(order.order_type)) +
       " · Контрагент: " +
@@ -509,6 +672,19 @@
         : "Статус формируется автоматически по выпуску и отгрузке.") +
       "</div>" +
       "  </div>" +
+      '    </div>' +
+      (!isPending
+        ? '    <details class="pc-order-management" id="orderManagementPanel" open>' +
+          '      <summary class="pc-order-management-toggle">Управление заказом' +
+          '        <span id="partialOutboundPermissionSummary" class="pc-order-permission-summary" role="status"></span></summary>' +
+          '      <div class="pc-order-management-body">' +
+          '        <button class="btn btn-outline" type="button" id="orderExcelBtn">Сформировать Excel ЧЗ</button>' +
+          '        <div id="partialOutboundPermissionWrap" class="pc-order-permission-panel"></div>' +
+          '      </div>' +
+          '    </details>'
+        : '') +
+      '  </div>' +
+      (!isPending ? '<div id="orderExcelStatus" class="pc-status pc-order-excel-status" role="status"></div><div id="orderExcelPreview" class="pc-order-excel-preview"></div>' : '') +
       '  <div id="orderLinesWrap" class="pc-status" style="margin-top:12px;">Загрузка строк...</div>' +
       (canManage
         ? '  <div class="pc-modal-footer">' +
@@ -602,15 +778,23 @@
       order: order,
       lines: [],
       expandedOrderLineIds: {},
+      permissionLoaded: false,
+      permissionBusy: false,
+      permissionGeneration: 0,
+      permissionMessage: "",
       refresh: refreshOrderModalContent,
       close: close,
     };
 
+    bindExcelExport(modal, order);
+    renderPartialOutboundPermission(modal, order);
     refreshOrderModalContent();
   }
 
   window.FlowStockPcOrderModal = {
     init: init,
+    renderExcelPreview: renderExcelPreview,
+    bindExcelExport: bindExcelExport,
     openOrderModal: openOrderModal,
     renderOrderLinesTable: renderOrderLinesTable,
     getOrderModalContentUpdates: getOrderModalContentUpdates,
@@ -621,6 +805,7 @@
     getOpenOrderModalController: getOpenOrderModalController,
     canManagePendingOrder: canManagePendingOrder,
     submitPendingOrderAction: submitPendingOrderAction,
+    permissionState: permissionState,
     __setOpenOrderModalControllerForTest: setOpenOrderModalControllerForTest,
   };
 })();

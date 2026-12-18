@@ -10,29 +10,33 @@ public sealed class WpfSchemaReadinessPostgresTests
     [Fact]
     public void Initialize_CurrentMigratedSchema_ReadOnlySessionSucceeds()
     {
-        var baseConnectionString = Environment.GetEnvironmentVariable("FLOWSTOCK_POSTGRES_TEST_CONNECTION");
-        if (string.IsNullOrWhiteSpace(baseConnectionString))
+        var readOnly = BuildConnectionString(RequireTestConnection(), null, readOnly: true);
+        using (var connection = new NpgsqlConnection(readOnly))
         {
-            return;
+            connection.Open();
+            using var command = new NpgsqlCommand("SHOW transaction_read_only;", connection);
+            Assert.Equal("on", command.ExecuteScalar());
         }
 
-        var readOnly = BuildReadOnlyConnectionString(baseConnectionString, null);
         new PostgresDataStore(readOnly).Initialize();
     }
 
     [Theory]
-    [InlineData("missing_table", "Missing table 'items'")]
-    [InlineData("missing_column", "Missing column 'item_types.enable_marking'")]
-    [InlineData("missing_constraint", "Missing constraint 'ck_orders_terminal_partial_outbound_false'")]
-    [InlineData("nonnullable_order_id", "'marking_order.order_id' must be nullable")]
-    [InlineData("empty_migrations", "no applied migrations")]
-    public void Initialize_IncompleteSchema_ReadOnlySessionFailsClosed(string scenario, string expectedMessage)
+    [InlineData("missing_table", "Missing table 'items'", true)]
+    [InlineData("missing_column", "Missing column 'item_types.enable_marking'", true)]
+    [InlineData("missing_column", "Missing column 'item_types.enable_marking'", false)]
+    [InlineData("quoted_column", "Missing column 'item_types.enable_marking'", true)]
+    [InlineData("notification_table", "Missing table 'business_notifications'", true)]
+    [InlineData("notification_revision", "Missing column 'orders.notification_revision'", true)]
+    [InlineData("notification_payload", "Missing column 'business_notifications.payload'", true)]
+    [InlineData("missing_constraint", "Missing constraint 'ck_orders_terminal_partial_outbound_false'", true)]
+    [InlineData("nonnullable_order_id", "'marking_order.order_id' must be nullable", true)]
+    [InlineData("nonnullable_order_id", "'marking_order.order_id' must be nullable", false)]
+    [InlineData("missing_migrations", "Database schema is not initialized", true)]
+    [InlineData("empty_migrations", "no applied migrations", true)]
+    public void Initialize_IncompleteSchema_FailsClosed(string scenario, string expectedMessage, bool readOnly)
     {
-        var baseConnectionString = Environment.GetEnvironmentVariable("FLOWSTOCK_POSTGRES_TEST_CONNECTION");
-        if (string.IsNullOrWhiteSpace(baseConnectionString))
-        {
-            return;
-        }
+        var baseConnectionString = RequireTestConnection();
 
         // Only the dedicated migrated test database may receive the disposable fixture.
         var builder = new NpgsqlConnectionStringBuilder(baseConnectionString);
@@ -41,9 +45,10 @@ public sealed class WpfSchemaReadinessPostgresTests
         var schema = "wpf_schema_" + Guid.NewGuid().ToString("N");
         using var admin = new NpgsqlConnection(baseConnectionString);
         admin.Open();
+        // Never attempt cleanup of a schema that this test did not create.
+        RunSql(admin, $"CREATE SCHEMA \"{schema}\";");
         try
         {
-            RunSql(admin, $"CREATE SCHEMA \"{schema}\";");
             foreach (var table in RequiredFixtureTables)
             {
                 RunSql(admin, $"CREATE TABLE \"{schema}\".\"{table}\" (LIKE public.\"{table}\" INCLUDING CONSTRAINTS);");
@@ -58,6 +63,21 @@ public sealed class WpfSchemaReadinessPostgresTests
                 case "missing_column":
                     RunSql(admin, $"ALTER TABLE \"{schema}\".item_types DROP COLUMN enable_marking;");
                     break;
+                case "quoted_column":
+                    RunSql(admin, $"ALTER TABLE \"{schema}\".item_types RENAME COLUMN enable_marking TO \"ENABLE_MARKING\";");
+                    break;
+                case "notification_table":
+                    RunSql(admin, $"DROP TABLE \"{schema}\".business_notifications;");
+                    break;
+                case "notification_revision":
+                    RunSql(admin, $"ALTER TABLE \"{schema}\".orders DROP COLUMN notification_revision;");
+                    break;
+                case "notification_payload":
+                    RunSql(admin, $"ALTER TABLE \"{schema}\".business_notifications DROP COLUMN payload;");
+                    break;
+                case "missing_migrations":
+                    RunSql(admin, $"DROP TABLE \"{schema}\".schema_migrations;");
+                    break;
                 case "missing_constraint":
                     RunSql(admin, $"ALTER TABLE \"{schema}\".orders DROP CONSTRAINT ck_orders_terminal_partial_outbound_false;");
                     break;
@@ -71,8 +91,8 @@ public sealed class WpfSchemaReadinessPostgresTests
                     throw new ArgumentOutOfRangeException(nameof(scenario));
             }
 
-            var readOnly = BuildReadOnlyConnectionString(baseConnectionString, schema);
-            var error = Assert.Throws<InvalidOperationException>(() => new PostgresDataStore(readOnly).Initialize());
+            var candidateConnection = BuildConnectionString(baseConnectionString, schema, readOnly);
+            var error = Assert.Throws<InvalidOperationException>(() => new PostgresDataStore(candidateConnection).Initialize());
             Assert.Contains(expectedMessage, error.Message, StringComparison.OrdinalIgnoreCase);
             Assert.Contains("migrate.sh", error.Message, StringComparison.Ordinal);
         }
@@ -83,12 +103,23 @@ public sealed class WpfSchemaReadinessPostgresTests
         }
     }
 
-    private static string BuildReadOnlyConnectionString(string connectionString, string? schema)
+    private static string RequireTestConnection()
+    {
+        var connectionString = Environment.GetEnvironmentVariable("FLOWSTOCK_POSTGRES_TEST_CONNECTION");
+        if (string.IsNullOrWhiteSpace(connectionString))
+        {
+            throw new InvalidOperationException("Set FLOWSTOCK_POSTGRES_TEST_CONNECTION for PostgreSQL schema readiness tests.");
+        }
+
+        return connectionString;
+    }
+
+    private static string BuildConnectionString(string connectionString, string? schema, bool readOnly)
     {
         var builder = new NpgsqlConnectionStringBuilder(connectionString)
         {
             Pooling = false,
-            Options = "-c default_transaction_read_only=on"
+            Options = readOnly ? "-c default_transaction_read_only=on" : "-c default_transaction_read_only=off"
         };
         if (schema != null)
         {
@@ -111,6 +142,6 @@ public sealed class WpfSchemaReadinessPostgresTests
         "docs", "doc_lines", "production_pallets", "production_pallet_lines",
         "ledger", "tsd_devices", "marking_order", "marking_code", "client_blocks",
         "warehouse_action_bundles", "warehouse_action_lines", "warehouse_tasks",
-        "warehouse_task_lines", "warehouse_task_events", "locations"
+        "warehouse_task_lines", "warehouse_task_events", "locations", "business_notifications"
     ];
 }

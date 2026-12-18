@@ -1,3 +1,4 @@
+using FlowStock.App;
 using FlowStock.Core.Models;
 using FlowStock.Core.Abstractions;
 using FlowStock.Core.Services;
@@ -282,9 +283,14 @@ public sealed class ProductionPalletFillingCorrectionContractTests
             "Services",
             "WpfProductionPalletApiService.cs"));
 
-        Assert.Contains("if (!string.Equals(payload, _requestPayload, StringComparison.Ordinal))", window);
-        Assert.Equal(1, window.Split("_requestId = Guid.NewGuid();", StringSplitOptions.None).Length - 1);
-        Assert.Contains("_requestId!.Value", window);
+        Assert.Contains("_session.BeginConfirm(ReasonTextBox.Text)", window);
+        Assert.Contains("intent.RequestId, intent.HuCode, intent.Action, intent.Reason", window);
+        Assert.Contains("_session.CompleteConfirm(result)", window);
+        Assert.Contains("ConfirmButton.IsEnabled = !_busy && _session.CanConfirm", window);
+        Assert.DoesNotContain("&& _corDocId == null", window);
+        Assert.Contains("TrySearchHuCodesAsync(query, SearchLimit, token)", window);
+        Assert.Contains("IsEditable=\"True\"", xaml);
+        Assert.Contains("NextHu_Click", xaml);
         Assert.Contains("При сетевом timeout повторите подтверждение", window);
         Assert.Contains("LedgerText", xaml);
         Assert.Contains("HistoryGrid_SelectionChanged", xaml);
@@ -294,6 +300,119 @@ public sealed class ProductionPalletFillingCorrectionContractTests
         Assert.Contains("ActorName = Environment.UserName", api);
         Assert.Contains("DeviceName = Environment.MachineName", api);
     }
+
+    [Theory]
+    [InlineData("2369", 50, "/api/hus?take=50&q=2369")]
+    [InlineData(" HU-0002369 ", 50, "/api/hus?take=50&q=HU-0002369")]
+    [InlineData("HU&1", 50, "/api/hus?take=50&q=HU%261")]
+    [InlineData("", 50, "/api/hus?take=50")]
+    [InlineData(null, 5000, "/api/hus?take=1000")]
+    public void WpfHuSearch_BoundedRegistryQueryPreservesPartialCode(string? search, int take, string expected)
+    {
+        Assert.Equal(expected, WpfHuApiService.BuildHuSearchPath(search, take));
+    }
+
+    [Fact]
+    public void WpfSession_SequentialCorrectionsWithFreshPreviewAndNewRequestId()
+    {
+        var session = new HuCorrectionSession();
+        Assert.True(session.ChangeHu("hu-0002369"));
+        Assert.True(session.AcceptPreview("HU-0002369", AllowedPreview("HU-0002369")));
+        var first = session.BeginConfirm("Ошибочное наполнение");
+        Assert.NotNull(first);
+        session.CompleteConfirm(Success());
+        Assert.False(session.CanConfirm);
+        Assert.NotNull(session.Result);
+
+        Assert.True(session.ChangeHu("HU-0002370"));
+        Assert.Null(session.Result);
+        Assert.Null(session.Preview);
+        Assert.False(session.CanConfirm);
+        Assert.True(session.AcceptPreview("HU-0002370", AllowedPreview("HU-0002370")));
+        var second = session.BeginConfirm("Ошибочное наполнение");
+        Assert.NotNull(second);
+        Assert.Equal("HU-0002370", second.HuCode);
+        Assert.NotEqual(first.RequestId, second.RequestId);
+        session.CompleteConfirm(Success());
+        Assert.False(session.CanConfirm);
+    }
+
+    [Fact]
+    public void WpfSession_EditInvalidatesPreviewAndRejectsLateOrMismatchedResponse()
+    {
+        var session = new HuCorrectionSession();
+        session.ChangeHu("HU-0002369");
+        Assert.True(session.AcceptPreview("HU-0002369", AllowedPreview("HU-0002369")));
+        Assert.True(session.CanConfirm);
+        session.ChangeHu("236");
+        Assert.False(session.CanConfirm);
+        Assert.Null(session.Preview);
+        Assert.False(session.AcceptPreview("HU-0002369", AllowedPreview("HU-0002369")));
+        session.ChangeHu("HU-0002370");
+        Assert.False(session.AcceptPreview("HU-0002370", AllowedPreview("HU-0002369")));
+        Assert.False(session.CanConfirm);
+        Assert.True(session.AcceptPreview("HU-0002370", AllowedPreview("HU-0002370")));
+        Assert.False(session.AcceptPreview("HU-0002370", WpfHuCorrectionPreviewResult.Failure("network")));
+        Assert.False(session.CanConfirm);
+        Assert.Null(session.Preview);
+    }
+
+    [Fact]
+    public void WpfSession_BlockedPreviewNeverProducesIntent()
+    {
+        var session = new HuCorrectionSession();
+        session.ChangeHu("HU-0002369");
+        Assert.True(session.AcceptPreview("HU-0002369", AllowedPreview("HU-0002369") with { CanConfirm = false }));
+        Assert.False(session.CanConfirm);
+        Assert.Null(session.BeginConfirm("Причина"));
+    }
+
+    [Fact]
+    public void WpfSession_UnknownOutcomeLocksSelectionAndReusesExactIntent()
+    {
+        var session = new HuCorrectionSession();
+        session.ChangeHu("HU-0002369");
+        session.AcceptPreview("HU-0002369", AllowedPreview("HU-0002369"));
+        var first = session.BeginConfirm("  Причина\r\nСкана  ");
+        Assert.NotNull(first);
+        Assert.Equal("Причина\nСкана", first.Reason);
+        session.CompleteConfirm(WpfHuCorrectionConfirmResult.Failure("timeout"));
+        Assert.True(session.CanConfirm);
+        Assert.False(session.ChangeHu("HU-0002370"));
+        session.ClearPreview();
+        Assert.False(session.AcceptPreview("HU-0002369", AllowedPreview("HU-0002369")));
+        Assert.Same(first, session.BeginConfirm("Другая причина"));
+        session.CompleteConfirm(Success() with { Replay = true });
+        Assert.Null(session.Pending);
+        Assert.False(session.CanConfirm);
+        Assert.True(session.ChangeHu("HU-0002370"));
+    }
+
+    [Fact]
+    public void WpfSession_DefinitiveRejectionRequiresFreshPreview()
+    {
+        var session = new HuCorrectionSession();
+        session.ChangeHu("HU-0002369");
+        session.AcceptPreview("HU-0002369", AllowedPreview("HU-0002369"));
+        var first = session.BeginConfirm("Причина");
+        Assert.NotNull(first);
+        session.CompleteConfirm(WpfHuCorrectionConfirmResult.Failure("blocked") with { IsDefinitiveFailure = true });
+        Assert.Null(session.Pending);
+        Assert.Null(session.Preview);
+        Assert.False(session.CanConfirm);
+        session.AcceptPreview("HU-0002369", AllowedPreview("HU-0002369"));
+        var retry = session.BeginConfirm("Причина");
+        Assert.NotNull(retry);
+        Assert.NotEqual(first.RequestId, retry.RequestId);
+    }
+
+    private static WpfHuCorrectionPreviewResult AllowedPreview(string hu) =>
+        new(true, string.Empty, hu, "CORRECT_FILLED", true, 1, 2, "PRD-1", 0,
+            Array.Empty<WpfHuCorrectionComponent>(), Array.Empty<WpfHuCorrectionLedgerLine>(),
+            Array.Empty<WpfHuCorrectionBlocker>());
+
+    private static WpfHuCorrectionConfirmResult Success() =>
+        new(true, "OK", false, 1, "CORRECT_FILLED", 2, 3, 4);
 
     private static string FindRepositoryRoot()
     {

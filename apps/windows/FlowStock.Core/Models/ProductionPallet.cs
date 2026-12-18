@@ -281,6 +281,7 @@ public sealed class ProductionPalletCancelPlanRow
     public bool IsSelectedByDefault { get; init; }
     public string? DisabledReason { get; init; }
     public bool HasMarkingWarning { get; init; }
+    public string? ReturnPlanWarning { get; init; }
 }
 
 public sealed class ProductionPalletPlanAdoptionResult

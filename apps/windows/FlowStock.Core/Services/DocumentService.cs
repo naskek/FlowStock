@@ -16,7 +16,6 @@ public sealed class DocumentService
     private const string ProductionPalletHuDistributionMessage = "Для выпуска с планом паллет распределение HU выполняется через план паллет";
     private const double QtyTolerance = 0.000001;
     private static readonly HashSet<string> EmptyHuSet = new(StringComparer.OrdinalIgnoreCase);
-    private static bool KmWorkflowEnabled => false;
 
     public DocumentService(IDataStore data)
     {
@@ -527,15 +526,8 @@ public sealed class DocumentService
                 }
             }
 
-            if (KmWorkflowEnabled && doc.Type == DocType.Outbound)
-            {
-                AutoAssignOutboundKmCodes(store, doc, lines, docHu, docId);
-            }
 
-            if (doc.Type == DocType.ProductionReceipt)
-            {
-                AutoAssignProductionReceiptMarkingCodes(store, doc, lines, closedAt);
-            }
+
 
             foreach (var line in lines)
             {
@@ -773,7 +765,7 @@ public sealed class DocumentService
             TryRefreshLinkedOrderStatus(store, doc, lines, timing);
             partialOutboundPermissionAutoReset = permissionBeforeByOrderId.Any(entry =>
                 entry.Value && store.GetOrder(entry.Key)?.AllowPartialOutbound == false);
-            AddCloseBusinessNotifications(store, doc, closedAt);
+            AddCloseBusinessNotifications(store, doc, lines, closedAt);
         });
         transactionStopwatch.Stop();
         timing.LedgerTransactionMs = transactionStopwatch.ElapsedMilliseconds;
@@ -1260,7 +1252,7 @@ public sealed class DocumentService
         var normalizedFromHu = NormalizeHuValue(fromHu);
         var normalizedToHu = NormalizeHuValue(toHu);
         ValidateLineLocations(doc.Type, line.FromLocationId, line.ToLocationId, normalizedFromHu, normalizedToHu);
-        EnsureHuAssignmentAllowed(_data, doc.Type, line.Id);
+
 
         if (qty > line.Qty + 0.000001)
         {
@@ -1375,7 +1367,6 @@ public sealed class DocumentService
             throw new InvalidOperationException("Количество в строке должно быть больше 0.");
         }
 
-        EnsureHuAssignmentAllowed(_data, doc.Type, line.Id);
 
         if (line.PackSingleHu && line.Qty > maxQtyPerHu + 0.000001)
         {
@@ -1634,7 +1625,7 @@ public sealed class DocumentService
             var wholeLines = new List<DocLine>();
             foreach (var line in targetLines)
             {
-                EnsureHuAssignmentAllowed(store, doc.Type, line.Id);
+
 
                 if (!itemsById.TryGetValue(line.ItemId, out var item))
                 {
@@ -2133,69 +2124,6 @@ public sealed class DocumentService
             {
                 check.Errors.Add(
                     $"{rowLabel}: количество {FormatQty(line.Qty)} превышает лимит {FormatQty(maxQtyPerHu)} на один HU. Разбейте строку на несколько HU.");
-            }
-
-            if (KmWorkflowEnabled
-                && doc.Type == DocType.ProductionReceipt
-                && item?.IsChestnyZnakMarkingRequired == true)
-            {
-                var rounded = Math.Round(line.Qty);
-                if (Math.Abs(line.Qty - rounded) > 0.0001)
-                {
-                    check.Errors.Add($"{rowLabel}: количество для маркируемого товара должно быть целым.");
-                }
-                else
-                {
-                    var required = (int)rounded;
-                    var assigned = CountReceiptMarkingCodes(_data, line.Id);
-                    if (assigned < required)
-                    {
-                        var available = _data.CountAvailableProductionMarkingCodesForReceipt(
-                            doc.OrderId,
-                            line.ItemId,
-                            item.Gtin);
-                        if (assigned + available < required)
-                        {
-                            check.Errors.Add(
-                                $"{rowLabel}: требуется {required} код(ов) КМ, привязано {assigned}, доступно свободных {available}.");
-                        }
-                    }
-                }
-            }
-
-            if (KmWorkflowEnabled
-                && item?.IsChestnyZnakMarkingRequired == true
-                && doc.Type == DocType.Outbound)
-            {
-                var rounded = Math.Round(line.Qty);
-                if (Math.Abs(line.Qty - rounded) > 0.0001)
-                {
-                    check.Errors.Add($"{rowLabel}: количество для маркируемого товара должно быть целым.");
-                }
-                else
-                {
-                    var required = (int)rounded;
-                    var assigned = _data.CountKmCodesByShipmentLine(line.Id);
-                    if (assigned > required)
-                    {
-                        check.Errors.Add($"{rowLabel}: привязано больше кодов КМ ({assigned}), чем количество в строке ({required}).");
-                        continue;
-                    }
-
-                    var missing = required - assigned;
-                    if (missing > 0)
-                    {
-                        var gtin14 = NormalizeGtinForKm(item.Gtin);
-                        var huId = ResolveHuId(_data, fromHu);
-                        var availableForAuto = GetAvailableKmForOutbound(_data, doc.OrderId, line.ItemId, gtin14, line.FromLocationId, huId, missing).Count;
-                        if (availableForAuto < missing)
-                        {
-                            check.Errors.Add(
-                                $"{rowLabel}: недостаточно КМ для авто-отгрузки. " +
-                                $"Нужно {required}, уже привязано {assigned}, доступно {assigned + availableForAuto}.");
-                        }
-                    }
-                }
             }
 
             if (doc.Type == DocType.Outbound && line.OrderLineId.HasValue)
@@ -3062,80 +2990,42 @@ public sealed class DocumentService
         return result;
     }
 
-    private static void AddCloseBusinessNotifications(IDataStore store, Doc doc, DateTime createdAt)
+    private static void AddCloseBusinessNotifications(IDataStore store, Doc doc, IReadOnlyList<DocLine> lines, DateTime createdAt)
     {
+        // Status transition notifications are written atomically by the canonical status writer.
+        if (doc.Type != DocType.Outbound) return;
         try
         {
-            if (doc.Type == DocType.Outbound)
+            var headerOrder = doc.OrderId.HasValue ? store.GetOrder(doc.OrderId.Value) : null;
+            store.AddBusinessNotification(new BusinessNotification
             {
+                EventType = "OUTBOUND_CLOSED",
+                Title = $"Отгрузка {doc.DocRef} проведена",
+                Message = "",
+                EntityType = "DOC", EntityId = doc.Id, EntityRef = doc.DocRef,
+                CreatedAt = createdAt.ToUniversalTime(), Source = "DOCUMENT_CLOSE",
+                DedupeKey = $"outbound_doc:{doc.Id}:closed",
+                Payload = BusinessNotificationContent.Snapshot(store, headerOrder, doc)
+            });
+            foreach (var orderId in CollectAffectedOrderIds(store, doc, lines))
+            {
+                var order = store.GetOrder(orderId);
+                if (order?.Type != OrderType.Customer) continue;
+                var remaining = store.GetOrderShipmentRemaining(orderId);
+                if (!remaining.Any(line => line.QtyRemaining > 0.000001)
+                    || !remaining.Any(line => line.QtyShipped > 0.000001)) continue;
+                var payload = BusinessNotificationContent.Snapshot(store, order, doc) with
+                {
+                    ShipmentLines = remaining.Select(line => new BusinessNotificationQuantity(
+                        line.ItemName, line.QtyOrdered, line.QtyShipped, line.QtyRemaining)).ToArray()
+                };
                 store.AddBusinessNotification(new BusinessNotification
                 {
-                    EventType = "OUTBOUND_CLOSED",
-                    Title = $"Отгрузка {doc.DocRef} закрыта",
-                    Message = "Все выбранные HU проведены сервером.",
-                    EntityType = "DOC",
-                    EntityId = doc.Id,
-                    EntityRef = doc.DocRef,
-                    CreatedAt = createdAt,
-                    Source = "DOCUMENT_CLOSE",
-                    DedupeKey = $"outbound_doc:{doc.Id}:closed"
-                });
-            }
-
-            if (!doc.OrderId.HasValue)
-            {
-                return;
-            }
-
-            var order = store.GetOrder(doc.OrderId.Value);
-            if (order == null)
-            {
-                return;
-            }
-
-            if (order.Type == OrderType.Customer && order.Status == OrderStatus.Accepted)
-            {
-                store.AddBusinessNotification(new BusinessNotification
-                {
-                    EventType = "CUSTOMER_ORDER_READY",
-                    Title = $"Заказ №{order.OrderRef} готов",
-                    Message = "Все требуемые паллеты произведены.",
-                    EntityType = "ORDER",
-                    EntityId = order.Id,
-                    EntityRef = order.OrderRef,
-                    CreatedAt = createdAt,
-                    Source = "ORDER_STATUS",
-                    DedupeKey = $"order:{order.Id}:status:ACCEPTED"
-                });
-            }
-            else if (order.Type == OrderType.Customer && order.Status == OrderStatus.Shipped)
-            {
-                store.AddBusinessNotification(new BusinessNotification
-                {
-                    EventType = "CUSTOMER_ORDER_SHIPPED",
-                    Title = $"Заказ №{order.OrderRef} полностью отгружен",
-                    Message = "Отгрузка заказа завершена.",
-                    EntityType = "ORDER",
-                    EntityId = order.Id,
-                    EntityRef = order.OrderRef,
-                    CreatedAt = createdAt,
-                    Source = "ORDER_STATUS",
-                    DedupeKey = $"order:{order.Id}:status:SHIPPED"
-                });
-            }
-            else if (order.Type == OrderType.Internal && order.Status == OrderStatus.Shipped)
-            {
-                store.AddBusinessNotification(new BusinessNotification
-                {
-                    EventType = "INTERNAL_ORDER_COMPLETED",
-                    Title = $"Внутренний заказ №{order.OrderRef} выполнен",
-                    Message = "Производство на склад завершено.",
-                    EntityType = "ORDER",
-                    EntityId = order.Id,
-                    EntityRef = order.OrderRef,
-                    CreatedAt = createdAt,
-                    Source = "ORDER_STATUS",
-                    DedupeKey = $"internal_order:{order.Id}:completed"
+                    EventType = "CUSTOMER_ORDER_PARTIALLY_SHIPPED",
+                    Title = $"Заказ {order.OrderRef} частично отгружен",
+                    Message = "", EntityType = "ORDER", EntityId = order.Id, EntityRef = order.OrderRef,
+                    CreatedAt = createdAt.ToUniversalTime(), Source = "DOCUMENT_CLOSE",
+                    DedupeKey = $"outbound_doc:{doc.Id}:order:{order.Id}:partial", Payload = payload
                 });
             }
         }
@@ -3529,122 +3419,6 @@ public sealed class DocumentService
         };
     }
 
-    private static void AutoAssignOutboundKmCodes(
-        IDataStore store,
-        Doc doc,
-        IReadOnlyList<DocLine> lines,
-        string? docHu,
-        long docId)
-    {
-        var itemsById = store.GetItems(null).ToDictionary(item => item.Id, item => item);
-        for (var index = 0; index < lines.Count; index++)
-        {
-            var line = lines[index];
-            if (!itemsById.TryGetValue(line.ItemId, out var item) || !item.IsMarked)
-            {
-                continue;
-            }
-
-            var rounded = Math.Round(line.Qty);
-            if (Math.Abs(line.Qty - rounded) > 0.0001)
-            {
-                continue;
-            }
-
-            var required = (int)rounded;
-            var assigned = store.CountKmCodesByShipmentLine(line.Id);
-            var missing = required - assigned;
-            if (missing <= 0)
-            {
-                continue;
-            }
-
-            var (fromHu, _) = ResolveLedgerHu(doc, line, docHu);
-            var huId = ResolveHuId(store, fromHu);
-            var gtin14 = NormalizeGtinForKm(item.Gtin);
-            var ids = GetAvailableKmForOutbound(store, doc.OrderId, line.ItemId, gtin14, line.FromLocationId, huId, missing);
-            if (ids.Count < missing)
-            {
-                throw new InvalidOperationException(
-                    $"Строка {index + 1} ({item.Name}): недостаточно КМ для авто-отгрузки. " +
-                    $"Нужно {required}, уже привязано {assigned}, доступно {assigned + ids.Count}.");
-            }
-
-            foreach (var codeId in ids)
-            {
-                store.MarkKmCodeShipped(codeId, docId, line.Id, doc.OrderId);
-            }
-        }
-    }
-
-    private static void AutoAssignProductionReceiptMarkingCodes(
-        IDataStore store,
-        Doc doc,
-        IReadOnlyList<DocLine> lines,
-        DateTime appliedAt)
-    {
-        var itemsById = store.GetItems(null).ToDictionary(item => item.Id, item => item);
-        for (var index = 0; index < lines.Count; index++)
-        {
-            var line = lines[index];
-            if (!itemsById.TryGetValue(line.ItemId, out var item) || !item.IsChestnyZnakMarkingRequired)
-            {
-                continue;
-            }
-
-            var rounded = Math.Round(line.Qty);
-            if (Math.Abs(line.Qty - rounded) > 0.0001)
-            {
-                throw new InvalidOperationException($"Строка {index + 1} ({item.Name}): количество для маркируемого товара должно быть целым.");
-            }
-
-            var required = (int)rounded;
-            var assigned = CountReceiptMarkingCodes(store, line.Id);
-            var missing = required - assigned;
-            if (missing <= 0)
-            {
-                continue;
-            }
-
-            var ids = store is ILineScopedMarkingCodeStore scopedStore
-                ? scopedStore.GetAvailableProductionMarkingCodeIdsForReceipt(
-                    doc.OrderId,
-                    line.ItemId,
-                    item.Gtin,
-                    missing,
-                    line.OrderLineId)
-                : store.GetAvailableProductionMarkingCodeIdsForReceipt(
-                    doc.OrderId,
-                    line.ItemId,
-                    item.Gtin,
-                    missing);
-            if (ids.Count == 0)
-            {
-                continue;
-            }
-
-            store.AssignProductionMarkingCodesToReceipt(ids, doc.Id, line.Id, appliedAt);
-        }
-    }
-
-    private static void EnsureHuAssignmentAllowed(IDataStore store, DocType type, long docLineId)
-    {
-        if (!KmWorkflowEnabled)
-        {
-            return;
-        }
-
-        if (type == DocType.ProductionReceipt && store.CountKmCodesByReceiptLine(docLineId) > 0)
-        {
-            throw new InvalidOperationException("Нельзя менять HU строки после привязки КМ.");
-        }
-
-        if (type == DocType.Outbound && store.CountKmCodesByShipmentLine(docLineId) > 0)
-        {
-            throw new InvalidOperationException("Нельзя менять HU строки после привязки КМ.");
-        }
-    }
-
     private static void EnsureNoProductionPalletPlanForHuDistribution(IDataStore store, Doc doc)
     {
         if (doc.Type == DocType.ProductionReceipt && store.HasProductionPallets(doc.Id))
@@ -3653,11 +3427,7 @@ public sealed class DocumentService
         }
     }
 
-    private static int CountReceiptMarkingCodes(IDataStore store, long receiptLineId)
-    {
-        return store.CountKmCodesByReceiptLine(receiptLineId)
-               + store.CountProductionMarkingCodesByReceiptLine(receiptLineId);
-    }
+
 
     private static long? ResolveHuId(IDataStore store, string? huCode)
     {
@@ -3670,30 +3440,7 @@ public sealed class DocumentService
         return record?.Id;
     }
 
-    private static IReadOnlyList<long> GetAvailableKmForOutbound(
-        IDataStore store,
-        long? orderId,
-        long itemId,
-        string? gtin14,
-        long? locationId,
-        long? huId,
-        int take)
-    {
-        var onHand = store.GetAvailableKmOnHandCodeIds(orderId, itemId, gtin14, locationId, huId, take);
-        if (onHand.Count >= take)
-        {
-            return onHand;
-        }
 
-        var missing = take - onHand.Count;
-        var inPool = store.GetAvailableKmCodeIds(null, orderId, itemId, gtin14, missing);
-        if (onHand.Count == 0)
-        {
-            return inPool;
-        }
-
-        return onHand.Concat(inPool).ToArray();
-    }
 
     private static void AddOutboundLedgerEntriesFromLocation(
         IDataStore store,
@@ -3787,19 +3534,15 @@ public sealed class DocumentService
         foreach (var pallet in pallets
                      .Where(pallet => string.Equals(pallet.Status, ProductionPalletStatus.Filled, StringComparison.OrdinalIgnoreCase)))
         {
-            if (metricsByPalletId.TryGetValue(pallet.Id, out var stockMetrics))
+            if (metricsByPalletId.TryGetValue(pallet.Id, out var stockMetrics)
+                && stockMetrics.Length > 0
+                && stockMetrics.All(metrics =>
+                    metrics.OutboundBySameHuQty + QtyTolerance >= metrics.PlannedQty))
             {
-                var analyses = stockMetrics
-                    .Select(ProductionPalletStockBackfillDecision.Analyze)
-                    .ToArray();
-                if (analyses.Length > 0
-                    && analyses.All(analysis => string.Equals(
-                        analysis.Decision,
-                        ProductionPalletStockBackfillDecisionCodes.AlreadyShippedSkip,
-                        StringComparison.OrdinalIgnoreCase)))
-                {
-                    continue;
-                }
+                // Only this physical HU's shipment can suppress its receipt.
+                // Order/item shipment totals also include previously shipped HU
+                // and must not prevent new pallets from entering the ledger.
+                continue;
             }
 
             foreach (var entry in BuildProductionPalletLedgerDrafts(pallet, docLinesById))

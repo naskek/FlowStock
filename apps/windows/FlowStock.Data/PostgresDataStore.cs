@@ -14,7 +14,7 @@ using NpgsqlTypes;
 
 namespace FlowStock.Data;
 
-public sealed class PostgresDataStore : IDataStore, IOrderRequestManagementStore, ILedgerEntryIdStore, ILineScopedMarkingCodeStore, IProductionPalletFillingCorrectionStore, IMarkingCutoverPreflightStore, IOptimizedOrderReadModelStore, IOptimizedOrderListMetricsStore, IOptimizedWarehouseProductionStateStore, IOptimizedOrderLinesStore, IOptimizedOrderLineHuFateStore, IOptimizedOperationOrderCandidatesStore, IOptimizedHuReservationCandidatesStore, IReadyHuBindingSummaryStore, IRequestsSummaryStore, IProductionPalletSummaryBatchStore, IOrderOwnedPalletSummaryBatchStore, IOptimizedTsdOutboundPickingStore, ITsdHuResolverStore, IHuOperatorFactsStore, IOrderStatusDiagnosticsStore, IOverShippedOrderDiagnosticsStore, IProductionPlanConsistencyDiagnosticsStore, IHuBindingManagementReadStore
+public sealed partial class PostgresDataStore : IDataStore, IReadOnlySnapshotStore, IOrderRequestIdempotencyStore, IBusinessNotificationJournalStore, IOrderRequestManagementStore, ILedgerEntryIdStore, ILineScopedMarkingCodeStore, IProductionPalletFillingCorrectionStore, IMarkingCutoverPreflightStore, IOptimizedOrderReadModelStore, IOptimizedOrderListMetricsStore, IOptimizedWarehouseProductionStateStore, IOptimizedOrderLinesStore, IOptimizedOrderLineHuFateStore, IOptimizedOperationOrderCandidatesStore, IOptimizedHuReservationCandidatesStore, IReadyHuBindingSummaryStore, IRequestsSummaryStore, IProductionPalletSummaryBatchStore, IOrderOwnedPalletSummaryBatchStore, IOptimizedTsdOutboundPickingStore, ITsdHuResolverStore, IHuOperatorFactsStore, IOrderStatusDiagnosticsStore, IOverShippedOrderDiagnosticsStore, IProductionPlanConsistencyDiagnosticsStore, IHuBindingManagementReadStore, IPrePlanRelevantInternalOrdersStore, IOrderRefLookupStore, IOrderRefSerializationStore
 {
     public sealed record OrderSqlDiagnostics(
         string Operation,
@@ -603,6 +603,7 @@ direct_produced_by_line AS (
     WHERE d.status = 'CLOSED'
       AND d.type = 'PRODUCTION_RECEIPT'
       AND dl.qty > 0
+" + InternalReceiptCorrectionSql.ExcludeCorrectedSource + @"
       AND NOT EXISTS (
           SELECT 1
           FROM doc_lines newer
@@ -789,6 +790,7 @@ unlinked_produced_by_item AS (
       AND d.type = 'PRODUCTION_RECEIPT'
       AND dl.order_line_id IS NULL
       AND dl.qty > 0
+" + InternalReceiptCorrectionSql.ExcludeCorrectedSource + @"
       AND NOT EXISTS (
           SELECT 1
           FROM doc_lines newer
@@ -806,6 +808,7 @@ production_totals_by_order AS (
     WHERE d.status = 'CLOSED'
       AND d.type = 'PRODUCTION_RECEIPT'
       AND dl.qty > 0
+" + InternalReceiptCorrectionSql.ExcludeCorrectedSource + @"
       AND NOT EXISTS (
           SELECT 1
           FROM doc_lines newer
@@ -954,197 +957,6 @@ pallet_summary AS (
     INNER JOIN order_scope os ON os.id = ps.order_id
     GROUP BY ps.order_id
 ),
-" + MarkingReservedFilledLedgerStockCte + @",
-reserved_stock_hu_by_line AS (
-    SELECT p.order_line_id,
-           SUM(LEAST(p.qty_planned, ls.qty)) AS reserved_stock_hu_qty
-    FROM order_receipt_plan_lines p
-    INNER JOIN order_lines_scope ols ON ols.id = p.order_line_id
-    INNER JOIN order_base ob ON ob.id = p.order_id AND ob.order_type = 'CUSTOMER'
-    INNER JOIN ledger_stock_by_hu ls ON ls.item_id = p.item_id
-                                    AND ls.hu_code = UPPER(BTRIM(p.to_hu))
-    WHERE p.qty_planned > 0
-      AND p.to_hu IS NOT NULL
-      AND BTRIM(p.to_hu) <> ''
-    GROUP BY p.order_line_id
-),
-markable_line_need AS (
-    SELECT olm.order_id,
-           olm.item_id,
-           olm.qty_ordered,
-           NULLIF(BTRIM(i.gtin), '') AS gtin,
-           CASE
-               WHEN olm.order_type = 'INTERNAL' THEN GREATEST(0, olm.qty_ordered)
-               ELSE GREATEST(0, olm.qty_ordered - olm.qty_shipped - COALESCE(rsh.reserved_stock_hu_qty, 0))
-           END AS qty_for_marking
-    FROM order_line_metrics olm
-    INNER JOIN items i ON i.id = olm.item_id
-    INNER JOIN item_types it ON it.id = i.item_type_id
-    LEFT JOIN reserved_stock_hu_by_line rsh ON rsh.order_line_id = olm.order_line_id
-    WHERE COALESCE(it.enable_marking, FALSE) = TRUE
-      AND NULLIF(BTRIM(i.gtin), '') IS NOT NULL
-),
-markable_item_need AS (
-    SELECT order_id,
-           item_id,
-           gtin,
-           SUM(qty_for_marking) AS qty_for_marking
-    FROM markable_line_need
-    GROUP BY order_id, item_id, gtin
-),
-needed_marking_keys AS (
-    SELECT DISTINCT item_id,
-           gtin
-    FROM markable_item_need
-    WHERE qty_for_marking > 0
-),
-selected_marking_orders AS (
-    SELECT mo.id,
-           COALESCE(mo.order_id, mo.source_order_id) AS order_id,
-           mo.item_id,
-           mo.gtin
-    FROM marking_order mo
-    WHERE COALESCE(mo.order_id, mo.source_order_id) IS NOT NULL
-      AND EXISTS (
-          SELECT 1
-          FROM order_scope os
-          WHERE os.id = COALESCE(mo.order_id, mo.source_order_id)
-      )
-      AND mo.status NOT IN (@marking_status_cancelled, @marking_status_failed)
-      AND (mo.source_type IN (@production_need_source_type, @production_order_source_type)
-           OR mo.order_id IS NOT NULL)
-),
-free_code_buckets AS (
-    SELECT smo.order_id,
-           COALESCE(smo.item_id, 0) AS item_id,
-           COALESCE(NULLIF(BTRIM(COALESCE(smo.gtin, c.gtin)), ''), '') AS normalized_gtin,
-           COUNT(*) AS free_qty
-    FROM selected_marking_orders smo
-    INNER JOIN marking_code c ON c.marking_order_id = smo.id
-                             AND c.status IN (@marking_code_status_reserved, @marking_code_status_printed)
-                             AND c.receipt_doc_id IS NULL
-                             AND c.receipt_line_id IS NULL
-    GROUP BY smo.order_id,
-             COALESCE(smo.item_id, 0),
-             COALESCE(NULLIF(BTRIM(COALESCE(smo.gtin, c.gtin)), ''), '')
-),
-free_need_matches AS (
-    SELECT need.order_id,
-           need.item_id,
-           COALESCE(need.gtin, '') AS gtin,
-           bucket.free_qty AS matched_qty
-    FROM markable_item_need need
-    INNER JOIN free_code_buckets bucket ON bucket.order_id = need.order_id
-                                       AND bucket.item_id = need.item_id
-    UNION ALL
-    SELECT need.order_id,
-           need.item_id,
-           COALESCE(need.gtin, '') AS gtin,
-           bucket.free_qty AS matched_qty
-    FROM markable_item_need need
-    INNER JOIN free_code_buckets bucket ON bucket.order_id = need.order_id
-                                       AND bucket.item_id <> need.item_id
-                                       AND NULLIF(BTRIM(need.gtin), '') IS NOT NULL
-                                       AND bucket.normalized_gtin = COALESCE(need.gtin, '')
-),
-free_marking_need_coverage AS (
-    SELECT order_id,
-           item_id,
-           gtin,
-           SUM(matched_qty) AS codes_total
-    FROM free_need_matches
-    GROUP BY order_id,
-             item_id,
-             gtin
-),
-bound_code_buckets AS (
-    SELECT ols.order_id,
-           ols.item_id,
-           COALESCE(NULLIF(BTRIM(i.gtin), ''), '') AS normalized_gtin,
-           COUNT(*) AS bound_qty
-    FROM selected_marking_orders smo
-    INNER JOIN marking_code c ON c.marking_order_id = smo.id
-                             AND c.status <> @marking_code_status_voided
-                             AND c.receipt_line_id IS NOT NULL
-    INNER JOIN doc_lines dl ON dl.id = c.receipt_line_id
-    INNER JOIN order_lines_scope ols ON ols.id = dl.order_line_id
-                                    AND ols.order_id = smo.order_id
-    INNER JOIN items i ON i.id = ols.item_id
-    GROUP BY ols.order_id,
-             ols.item_id,
-             COALESCE(NULLIF(BTRIM(i.gtin), ''), '')
-),
-bound_need_matches AS (
-    SELECT need.order_id,
-           need.item_id,
-           COALESCE(need.gtin, '') AS gtin,
-           bucket.bound_qty AS matched_qty
-    FROM markable_item_need need
-    INNER JOIN bound_code_buckets bucket ON bucket.order_id = need.order_id
-                                        AND bucket.item_id = need.item_id
-    UNION ALL
-    SELECT need.order_id,
-           need.item_id,
-           COALESCE(need.gtin, '') AS gtin,
-           bucket.bound_qty AS matched_qty
-    FROM markable_item_need need
-    INNER JOIN bound_code_buckets bucket ON bucket.order_id = need.order_id
-                                        AND bucket.item_id <> need.item_id
-                                        AND NULLIF(BTRIM(need.gtin), '') IS NOT NULL
-                                        AND bucket.normalized_gtin = COALESCE(need.gtin, '')
-),
-bound_marking_need_coverage AS (
-    SELECT order_id,
-           item_id,
-           gtin,
-           SUM(matched_qty) AS codes_total
-    FROM bound_need_matches
-    GROUP BY order_id,
-             item_id,
-             gtin
-),
-marking_need_coverage AS (
-    SELECT need.order_id,
-           need.item_id,
-           need.gtin,
-           need.qty_for_marking,
-           COALESCE(free.codes_total, 0) AS free_qty,
-           COALESCE(bound.codes_total, 0) AS bound_qty,
-           COALESCE(free.codes_total, 0) + COALESCE(bound.codes_total, 0) AS covered_qty
-    FROM markable_item_need need
-    LEFT JOIN free_marking_need_coverage free ON free.order_id = need.order_id
-                                             AND free.item_id = need.item_id
-                                             AND free.gtin = COALESCE(need.gtin, '')
-    LEFT JOIN bound_marking_need_coverage bound ON bound.order_id = need.order_id
-                                               AND bound.item_id = need.item_id
-                                               AND bound.gtin = COALESCE(need.gtin, '')
-),
-markable_order_flags AS (
-    SELECT order_id,
-           TRUE AS marking_applies,
-           BOOL_OR(qty_for_marking > 0) AS marking_required,
-           BOOL_OR(qty_ordered > 0) AS has_ordered_markable_qty
-    FROM markable_line_need
-    GROUP BY order_id
-),
-marking_code_covered_by_order AS (
-    SELECT order_id,
-           BOOL_OR(qty_for_marking > 0
-                   AND covered_qty + 0.000001 < qty_for_marking) AS has_uncovered_positive_need
-    FROM marking_need_coverage
-    GROUP BY order_id
-),
-marking_rollup AS (
-    SELECT ob.id AS order_id,
-           COALESCE(mof.marking_applies, FALSE) AS marking_applies,
-           COALESCE(mof.marking_required, FALSE) AS marking_required,
-           COALESCE(mof.marking_applies, FALSE)
-           AND COALESCE(mof.has_ordered_markable_qty, FALSE)
-           AND NOT COALESCE(mcb.has_uncovered_positive_need, FALSE) AS marking_completed
-    FROM order_base ob
-    LEFT JOIN markable_order_flags mof ON mof.order_id = ob.id
-    LEFT JOIN marking_code_covered_by_order mcb ON mcb.order_id = ob.id
-),
 active_order_control AS (
     SELECT DISTINCT ON (oto.order_id)
            oto.order_id,
@@ -1171,8 +983,7 @@ SELECT ob.id,
                WHEN ob.persisted_status = 'DRAFT'
                     AND NOT COALESCE(ss.any_produced, FALSE)
                     AND NOT COALESCE(opa.has_open_production_receipt, FALSE)
-                    AND COALESCE(ps.active_pallet_count, 0) = 0
-                    AND UPPER(BTRIM(COALESCE(ob.marking_status, ''))) NOT IN ('PRINTED', 'EXCEL_GENERATED') THEN 'DRAFT'
+                    AND COALESCE(ps.active_pallet_count, 0) = 0 THEN 'DRAFT'
                ELSE 'IN_PROGRESS'
            END
            ELSE CASE
@@ -1190,9 +1001,9 @@ SELECT ob.id,
        ob.marking_status,
        ob.marking_excel_generated_at,
        ob.marking_printed_at,
-       COALESCE(mr.marking_required, FALSE),
-       COALESCE(mr.marking_applies, FALSE),
-       COALESCE(mr.marking_completed, FALSE),
+       FALSE AS marking_required,
+       FALSE AS marking_applies,
+       FALSE AS marking_completed,
        CASE
            WHEN ob.persisted_status = 'CANCELLED' THEN NULL
            WHEN ob.order_type = 'INTERNAL'
@@ -1221,7 +1032,6 @@ FROM order_base ob
 LEFT JOIN status_summary ss ON ss.order_id = ob.id
 LEFT JOIN doc_summary ds ON ds.order_id = ob.id
 LEFT JOIN open_production_activity_by_order opa ON opa.order_id = ob.id
-LEFT JOIN marking_rollup mr ON mr.order_id = ob.id
 LEFT JOIN order_list_flags olf ON olf.order_id = ob.id
 LEFT JOIN pallet_summary ps ON ps.order_id = ob.id
 LEFT JOIN active_order_control aoc ON aoc.order_id = ob.id";
@@ -1256,8 +1066,23 @@ LEFT JOIN active_order_control aoc ON aoc.order_id = ob.id";
         EnsureSchemaReady(connection);
     }
 
+    public T ReadSnapshot<T>(Func<IDataStore, T> read)
+    {
+        // A separate read-only transaction also rejects accidental writes in called helpers.
+        using var connection = new NpgsqlConnection(_connectionString);
+        connection.Open();
+        using var transaction = connection.BeginTransaction(System.Data.IsolationLevel.RepeatableRead);
+        using (var command = new NpgsqlCommand("SET TRANSACTION READ ONLY", connection, transaction))
+            command.ExecuteNonQuery();
+        var result = read(new PostgresDataStore(connection, transaction,
+            _orderSqlDiagnosticsSink, _orderSqlExplainDiagnosticsSink));
+        transaction.Commit();
+        return result;
+    }
+
     public void ExecuteInTransaction(Action<IDataStore> work)
     {
+        using var transactionTiming = OperationTimings.Measure("transaction");
         if (_connection != null && _transaction != null)
         {
             work(this);
@@ -1265,13 +1090,12 @@ LEFT JOIN active_order_control aoc ON aoc.order_id = ob.id";
         }
 
         using var connection = new NpgsqlConnection(_connectionString);
-        connection.Open();
+        using (OperationTimings.Measure("connection_open")) connection.Open();
         using var transaction = connection.BeginTransaction();
 
         var scoped = new PostgresDataStore(connection, transaction, _orderSqlDiagnosticsSink, _orderSqlExplainDiagnosticsSink);
-        work(scoped);
-
-        transaction.Commit();
+        using (OperationTimings.Measure("transaction_work")) work(scoped);
+        using (OperationTimings.Measure("commit")) transaction.Commit();
     }
 
     private T ExecuteAtomic<T>(Func<PostgresDataStore, T> work)
@@ -1389,6 +1213,7 @@ HAVING COUNT(*) FILTER (WHERE UPPER(COALESCE(p.status, '')) <> 'CANCELLED') > 0
 
     public bool LockOrdersForUpdate(IReadOnlyCollection<long> orderIds)
     {
+        using var lockTiming = OperationTimings.Measure("order_lock");
         var ids = NormalizePositiveDistinctIds(orderIds)
             .OrderBy(id => id)
             .ToArray();
@@ -1816,8 +1641,9 @@ ON CONFLICT (order_id, operation_fingerprint) DO NOTHING;");
         return WithConnection(connection =>
         {
             using var command = CreateCommand(connection, @"
-INSERT INTO business_notifications(event_type, severity, title, message, entity_type, entity_id, entity_ref, created_at, source, dedupe_key)
-VALUES (@event_type, @severity, @title, @message, @entity_type, @entity_id, @entity_ref, @created_at, @source, @dedupe_key)
+INSERT INTO business_notifications(event_type, severity, title, message, entity_type, entity_id, entity_ref, created_at, source, dedupe_key, payload)
+VALUES (@event_type, @severity, @title, @message, @entity_type, @entity_id, @entity_ref, @created_at, @source, @dedupe_key,
+        CASE WHEN @payload IS NULL THEN NULL ELSE @payload || jsonb_build_object('correlation_id', txid_current()::text) END)
 ON CONFLICT (dedupe_key) DO NOTHING;");
             command.Parameters.AddWithValue("@event_type", notification.EventType);
             command.Parameters.AddWithValue("@severity", notification.Severity);
@@ -1829,6 +1655,8 @@ ON CONFLICT (dedupe_key) DO NOTHING;");
             command.Parameters.AddWithValue("@created_at", notification.CreatedAt);
             command.Parameters.AddWithValue("@source", notification.Source);
             command.Parameters.AddWithValue("@dedupe_key", notification.DedupeKey);
+            command.Parameters.Add("@payload", NpgsqlDbType.Jsonb).Value = notification.Payload == null
+                ? DBNull.Value : JsonSerializer.Serialize(notification.Payload, NotificationJsonOptions);
             return command.ExecuteNonQuery() > 0;
         });
     }
@@ -1839,7 +1667,7 @@ ON CONFLICT (dedupe_key) DO NOTHING;");
         {
             using var command = CreateCommand(connection, @"
 SELECT n.id, n.event_type, n.severity, n.title, n.message, n.entity_type, n.entity_id, n.entity_ref,
-       n.created_at, n.source, n.dedupe_key, (r.notification_id IS NOT NULL) AS is_read
+       n.created_at, n.source, n.dedupe_key, (r.notification_id IS NOT NULL) AS is_read, n.payload
 FROM business_notifications n
 LEFT JOIN business_notification_reads r ON r.notification_id = n.id AND r.reader_key = @reader_key
 WHERE (@unread_only = FALSE OR r.notification_id IS NULL)
@@ -1865,7 +1693,8 @@ LIMIT @limit;");
                     CreatedAt = reader.GetDateTime(8),
                     Source = reader.GetString(9),
                     DedupeKey = reader.GetString(10),
-                    IsRead = reader.GetBoolean(11)
+                    IsRead = reader.GetBoolean(11),
+                    Payload = reader.IsDBNull(12) ? null : JsonSerializer.Deserialize<BusinessNotificationPayload>(reader.GetString(12), NotificationJsonOptions)
                 });
             }
             return rows;
@@ -1877,8 +1706,8 @@ LIMIT @limit;");
         return WithConnection(connection =>
         {
             using var command = CreateCommand(connection, @"
-SELECT COUNT(*)
-FROM business_notifications n
+SELECT COUNT(DISTINCT n.journal_id)
+FROM business_notification_journal_members n
 LEFT JOIN business_notification_reads r ON r.notification_id = n.id AND r.reader_key = @reader_key
 WHERE r.notification_id IS NULL;");
             command.Parameters.AddWithValue("@reader_key", readerKey);
@@ -1892,7 +1721,8 @@ WHERE r.notification_id IS NULL;");
         {
             using var command = CreateCommand(connection, @"
 INSERT INTO business_notification_reads(notification_id, reader_key, read_at)
-SELECT id, @reader_key, @read_at FROM business_notifications WHERE id = @notification_id
+SELECT id, @reader_key, @read_at FROM business_notification_journal_members
+WHERE journal_id = (SELECT journal_id FROM business_notification_journal_members WHERE id = @notification_id)
 ON CONFLICT (notification_id, reader_key) DO NOTHING;");
             command.Parameters.AddWithValue("@notification_id", notificationId);
             command.Parameters.AddWithValue("@reader_key", readerKey);
@@ -4604,6 +4434,12 @@ WITH target_pallets AS (
     FROM production_pallets pp
     INNER JOIN docs d ON d.id = pp.prd_doc_id
     WHERE pp.id = ANY(@pallet_ids)
+      AND NOT EXISTS (
+          SELECT 1 FROM order_coverage_transfers t
+          WHERE t.production_pallet_id = pp.id
+            AND t.transfer_type = 'PLANNED_PALLET_ADOPTION'
+            AND (t.compensation_kind IS NULL OR t.compensated_at IS NULL)
+      )
       AND pp.status IN (@planned_status, @printed_status)
       AND d.status = @draft_status
       AND pp.filled_at IS NULL
@@ -4684,6 +4520,12 @@ WITH target_pallets AS (
     FROM production_pallets pp
     INNER JOIN docs d ON d.id = pp.prd_doc_id
     WHERE pp.id = ANY(@pallet_ids)
+      AND NOT EXISTS (
+          SELECT 1 FROM order_coverage_transfers t
+          WHERE t.production_pallet_id = pp.id
+            AND t.transfer_type = 'PLANNED_PALLET_ADOPTION'
+            AND (t.compensation_kind IS NULL OR t.compensated_at IS NULL)
+      )
       AND pp.status IN (@planned_status, @printed_status)
       AND d.status = @draft_status
       AND pp.filled_at IS NULL
@@ -5382,7 +5224,10 @@ WHERE pp.id = @production_pallet_id
   AND source_doc.id = @source_prd_doc_id
   AND source_doc.order_id = @source_order_id
   AND source_doc.type = @production_receipt_type
-  AND source_doc.status <> @closed_status
+  AND source_doc.status = @draft_status
+  AND target_doc.status = @draft_status
+  AND (SELECT COUNT(*) FROM production_pallet_lines pll
+       WHERE pll.production_pallet_id = pp.id) = @component_count
   AND NOT EXISTS (
       SELECT 1
       FROM production_pallet_lines pll
@@ -5410,6 +5255,8 @@ WHERE pp.id = @production_pallet_id
                 updatePallet.Parameters.AddWithValue("@printed_status", ProductionPalletStatus.Printed);
                 updatePallet.Parameters.AddWithValue("@production_receipt_type", DocTypeMapper.ToOpString(DocType.ProductionReceipt));
                 updatePallet.Parameters.AddWithValue("@closed_status", DocTypeMapper.StatusToString(DocStatus.Closed));
+                updatePallet.Parameters.AddWithValue("@draft_status", DocTypeMapper.StatusToString(DocStatus.Draft));
+                updatePallet.Parameters.AddWithValue("@component_count", compensation.Lines.Count);
                 updatePallet.Parameters.AddWithValue("@qty_tolerance", StockQuantityRules.QtyTolerance);
                 if (updatePallet.ExecuteNonQuery() != 1)
                 {
@@ -6598,6 +6445,68 @@ WHERE d.id = pp.prd_doc_id
         });
     }
 
+    private bool _orderReferencesLocked;
+
+    public void LockOrderReferences()
+    {
+        if (_connection == null || _transaction == null
+            || _transaction.IsolationLevel != System.Data.IsolationLevel.ReadCommitted)
+            throw new InvalidOperationException("Order reference allocation requires a READ COMMITTED transaction.");
+        if (_orderReferencesLocked) return;
+        using var timing = OperationTimings.Measure("order_ref_lock");
+        // One namespace for explicit refs AND numeric fallback. A per-ref lock
+        // cannot serialize different colliding refs that choose the same fallback.
+        // Keep this statement separate from the lookup: its READ COMMITTED snapshot
+        // must be taken after the previous owner commits, not before the wait.
+        using var command = CreateCommand(_connection, "SELECT pg_advisory_xact_lock(73422, 1);");
+        command.ExecuteNonQuery();
+        _orderReferencesLocked = true;
+    }
+
+    public bool HasOtherOrderWithRef(long excludedOrderId, string orderRef)
+    {
+        return WithConnection(connection =>
+        {
+            // Only read the reference column. GetOrders() materializes the entire
+            // HU/marking/production read model and is not appropriate for validation.
+            // Compare in .NET to preserve OrdinalIgnoreCase even for refs that
+            // PostgreSQL's locale-dependent LOWER() would fold differently.
+            using var command = CreateCommand(connection, @"
+SELECT order_ref
+FROM orders
+WHERE id <> @excluded_order_id;");
+            command.Parameters.AddWithValue("@excluded_order_id", excludedOrderId);
+            using var reader = command.ExecuteReader();
+            while (reader.Read())
+            {
+                if (string.Equals(reader.GetString(0), orderRef, StringComparison.OrdinalIgnoreCase))
+                {
+                    return true;
+                }
+            }
+
+            return false;
+        });
+    }
+
+    public IReadOnlyList<string> GetAllOrderRefsForNextNumber()
+    {
+        return WithConnection(connection =>
+        {
+            // Rare collision path: read only raw refs so numeric parsing remains
+            // identical to GenerateNextOrderRef's existing .NET implementation.
+            using var command = CreateCommand(connection, "SELECT order_ref FROM orders;");
+            using var reader = command.ExecuteReader();
+            var refs = new List<string>();
+            while (reader.Read())
+            {
+                refs.Add(reader.GetString(0));
+            }
+
+            return refs;
+        });
+    }
+
     public Order? GetOrder(long id)
     {
         return WithConnection(connection =>
@@ -6610,6 +6519,78 @@ WHERE d.id = pp.prd_doc_id
             using var reader = command.ExecuteReader();
             return reader.Read() ? ReadOrder(reader) : null;
         });
+    }
+
+    public IReadOnlyList<Order> GetPrePlanRelevantInternalOrders(IReadOnlyCollection<long> itemIds)
+    {
+        var ids = itemIds.Where(id => id > 0).Distinct().ToArray();
+        if (ids.Length == 0)
+        {
+            return Array.Empty<Order>();
+        }
+
+        // Candidate superset: matching INTERNAL order lines for expected supply,
+        // plus PRD pallets/components for adoption and skipped-candidate reasons.
+        // Do not filter by persisted SHIPPED: effective INTERNAL status can become
+        // IN_PROGRESS when its production demand changes.
+        var relevantOrderIds = WithConnection(connection =>
+        {
+            using var command = CreateCommand(connection, @"
+WITH relevant_order_ids AS (
+    SELECT ol.order_id
+    FROM order_lines ol
+    WHERE ol.item_id = ANY(@item_ids)
+    UNION
+    SELECT d.order_id
+    FROM docs d
+    INNER JOIN production_pallets pp ON pp.prd_doc_id = d.id
+    WHERE d.type = @prd_type
+      AND d.order_id IS NOT NULL
+      AND (
+          pp.item_id = ANY(@item_ids)
+          OR EXISTS (
+              SELECT 1
+              FROM production_pallet_lines pll
+              WHERE pll.production_pallet_id = pp.id
+                AND pll.item_id = ANY(@item_ids)
+          )
+      )
+)
+SELECT o.id
+FROM relevant_order_ids relevant
+INNER JOIN orders o ON o.id = relevant.order_id
+WHERE o.order_type = @internal_type
+  AND o.status NOT IN (@cancelled_status, @merged_status)
+ORDER BY o.id;
+");
+            command.Parameters.Add("@item_ids", NpgsqlDbType.Array | NpgsqlDbType.Bigint).Value = ids;
+            command.Parameters.AddWithValue("@internal_type", OrderStatusMapper.TypeToString(OrderType.Internal));
+            command.Parameters.AddWithValue("@prd_type", DocTypeMapper.ToOpString(DocType.ProductionReceipt));
+            command.Parameters.AddWithValue("@cancelled_status", OrderStatusMapper.StatusToString(OrderStatus.Cancelled));
+            command.Parameters.AddWithValue("@merged_status", OrderStatusMapper.StatusToString(OrderStatus.Merged));
+            using var reader = command.ExecuteReader();
+            var result = new List<long>();
+            while (reader.Read())
+            {
+                result.Add(reader.GetInt64(0));
+            }
+
+            return result;
+        });
+
+        // Reuse the canonical GetOrder effective status / projection. A plain
+        // SQL orders.status read here would change Draft/InProgress semantics.
+        var orders = new List<Order>(relevantOrderIds.Count);
+        foreach (var orderId in relevantOrderIds)
+        {
+            var order = GetOrder(orderId);
+            if (order?.Type == OrderType.Internal)
+            {
+                orders.Add(order);
+            }
+        }
+
+        return orders;
     }
 
     public IReadOnlyList<Order> GetOrders()
@@ -6747,6 +6728,7 @@ direct_produced_by_line AS (
     WHERE d.status = 'CLOSED'
       AND d.type = 'PRODUCTION_RECEIPT'
       AND dl.qty > 0
+{InternalReceiptCorrectionSql.ExcludeCorrectedSource}
       AND NOT EXISTS (
           SELECT 1
           FROM doc_lines newer
@@ -6765,6 +6747,7 @@ unlinked_produced_by_item AS (
       AND d.type = 'PRODUCTION_RECEIPT'
       AND dl.order_line_id IS NULL
       AND dl.qty > 0
+{InternalReceiptCorrectionSql.ExcludeCorrectedSource}
       AND NOT EXISTS (
           SELECT 1
           FROM doc_lines newer
@@ -6782,6 +6765,7 @@ production_totals_by_order AS (
     WHERE d.status = 'CLOSED'
       AND d.type = 'PRODUCTION_RECEIPT'
       AND dl.qty > 0
+{InternalReceiptCorrectionSql.ExcludeCorrectedSource}
       AND NOT EXISTS (
           SELECT 1
           FROM doc_lines newer
@@ -6909,8 +6893,7 @@ effective_orders AS (
                    WHEN co.persisted_status = 'DRAFT'
                         AND NOT COALESCE(ss.any_produced, FALSE)
                         AND NOT COALESCE(opa.has_open_production_receipt, FALSE)
-                        AND COALESCE(ps.active_pallet_count, 0) = 0
-                        AND UPPER(BTRIM(COALESCE(co.marking_status, ''))) NOT IN ('PRINTED', 'EXCEL_GENERATED') THEN 'DRAFT'
+                        AND COALESCE(ps.active_pallet_count, 0) = 0 THEN 'DRAFT'
                    ELSE 'IN_PROGRESS'
                END
                ELSE CASE
@@ -7397,8 +7380,8 @@ pallet_source AS (
 ),
 pallet_summary AS (
     SELECT ps.order_id,
-           COUNT(*) FILTER (WHERE ps.status <> @pallet_cancelled_status)::int AS planned_pallet_count,
-           COALESCE(SUM(ps.planned_qty) FILTER (WHERE ps.status <> @pallet_cancelled_status), 0)::double precision AS planned_qty,
+           COUNT(*) FILTER (WHERE ps.status IN ('PLANNED', 'PRINTED', 'FILLED'))::int AS planned_pallet_count,
+           COALESCE(SUM(ps.planned_qty) FILTER (WHERE ps.status IN ('PLANNED', 'PRINTED', 'FILLED')), 0)::double precision AS planned_qty,
            COUNT(*) FILTER (WHERE ps.status = @pallet_filled_status)::int AS filled_pallet_count,
            COALESCE(SUM(ps.planned_qty) FILTER (WHERE ps.status = @pallet_filled_status), 0)::double precision AS filled_qty
     FROM pallet_source ps
@@ -7426,7 +7409,6 @@ LEFT JOIN pallet_summary ON pallet_summary.order_id = os.id;
             command.Parameters.AddWithValue("@customer_order_type", OrderStatusMapper.TypeToString(OrderType.Customer));
             command.Parameters.AddWithValue("@internal_order_type", OrderStatusMapper.TypeToString(OrderType.Internal));
             command.Parameters.AddWithValue("@pallet_filled_status", ProductionPalletStatus.Filled);
-            command.Parameters.AddWithValue("@pallet_cancelled_status", ProductionPalletStatus.Cancelled);
             command.Parameters.AddWithValue("@qty_tolerance", StockQuantityRules.QtyTolerance);
 
             using var reader = command.ExecuteReader();
@@ -7485,29 +7467,32 @@ RETURNING id;
 
     public void UpdateOrder(Order order)
     {
-        WithConnection(connection =>
+        ExecuteInTransaction(scoped =>
         {
-            using var command = CreateCommand(connection, @"
+            var transactional = (PostgresDataStore)scoped;
+            transactional.WithConnection(connection =>
+            {
+                using var command = transactional.CreateCommand(connection, @"
 UPDATE orders
 SET order_ref = @order_ref,
     order_type = @order_type,
     partner_id = @partner_id,
     due_date = @due_date,
-    status = @status,
     comment = @comment,
     bind_reserved_stock = @bind_reserved_stock
 WHERE id = @id;
 ");
-            command.Parameters.AddWithValue("@order_ref", order.OrderRef);
-            command.Parameters.AddWithValue("@order_type", OrderStatusMapper.TypeToString(order.Type));
-            command.Parameters.AddWithValue("@partner_id", order.PartnerId.HasValue ? order.PartnerId.Value : DBNull.Value);
-            command.Parameters.AddWithValue("@due_date", order.DueDate.HasValue ? ToDbDateOnly(order.DueDate.Value) : DBNull.Value);
-            command.Parameters.AddWithValue("@status", OrderStatusMapper.StatusToString(order.Status));
-            command.Parameters.AddWithValue("@comment", string.IsNullOrWhiteSpace(order.Comment) ? DBNull.Value : order.Comment);
-            command.Parameters.AddWithValue("@bind_reserved_stock", order.UseReservedStock);
-            command.Parameters.AddWithValue("@id", order.Id);
-            command.ExecuteNonQuery();
-            return 0;
+                command.Parameters.AddWithValue("@order_ref", order.OrderRef);
+                command.Parameters.AddWithValue("@order_type", OrderStatusMapper.TypeToString(order.Type));
+                command.Parameters.AddWithValue("@partner_id", order.PartnerId.HasValue ? order.PartnerId.Value : DBNull.Value);
+                command.Parameters.AddWithValue("@due_date", order.DueDate.HasValue ? ToDbDateOnly(order.DueDate.Value) : DBNull.Value);
+                command.Parameters.AddWithValue("@comment", string.IsNullOrWhiteSpace(order.Comment) ? DBNull.Value : order.Comment);
+                command.Parameters.AddWithValue("@bind_reserved_stock", order.UseReservedStock);
+                command.Parameters.AddWithValue("@id", order.Id);
+                command.ExecuteNonQuery();
+                return 0;
+            });
+            transactional.UpdateOrderStatus(order.Id, order.Status);
         });
     }
 
@@ -7516,13 +7501,32 @@ WHERE id = @id;
         WithConnection(connection =>
         {
             using var command = CreateCommand(connection, @"
-UPDATE orders
-SET status = @status,
-    allow_partial_outbound = CASE
-        WHEN @status IN (@shipped_status, @cancelled_status, @merged_status) THEN FALSE
-        ELSE allow_partial_outbound
-    END
-WHERE id = @id;
+WITH previous AS MATERIALIZED (
+    SELECT id, status FROM orders WHERE id = @id FOR UPDATE
+), updated AS (
+    UPDATE orders o
+    SET status = @status,
+        allow_partial_outbound = CASE
+            WHEN @status IN (@shipped_status, @cancelled_status, @merged_status) THEN FALSE
+            ELSE o.allow_partial_outbound END,
+        notification_revision = o.notification_revision + CASE WHEN p.status IS DISTINCT FROM @status THEN 1 ELSE 0 END
+    FROM previous p WHERE o.id = p.id
+    RETURNING o.*, p.status AS old_status
+)
+INSERT INTO business_notifications(event_type, title, message, entity_type, entity_id, entity_ref, created_at, source, dedupe_key, payload)
+SELECT CASE WHEN o.order_type = 'INTERNAL' THEN 'INTERNAL_ORDER_COMPLETED'
+            WHEN o.status = 'ACCEPTED' THEN 'CUSTOMER_ORDER_READY' ELSE 'CUSTOMER_ORDER_SHIPPED' END,
+       'Заказ ' || o.order_ref || CASE WHEN p.name IS NULL THEN '' ELSE ' для «' || p.name || '»' END ||
+       CASE WHEN o.order_type = 'INTERNAL' THEN ' выполнен' WHEN o.status = 'ACCEPTED' THEN ' готов к отгрузке' ELSE ' полностью отгружен' END,
+       '', 'ORDER', o.id, o.order_ref, clock_timestamp(), 'ORDER_STATUS',
+       'order_transition:' || o.id || ':' || o.notification_revision || ':' || o.status,
+       jsonb_build_object('version', 1, 'order_id', o.id, 'order_ref', o.order_ref,
+                          'order_type', o.order_type, 'partner_name', p.name, 'correlation_id', txid_current()::text)
+FROM updated o LEFT JOIN partners p ON p.id = o.partner_id
+WHERE o.old_status IS DISTINCT FROM o.status
+  AND ((o.order_type = 'CUSTOMER' AND o.status IN ('ACCEPTED','SHIPPED'))
+       OR (o.order_type = 'INTERNAL' AND o.status = 'SHIPPED'))
+ON CONFLICT (dedupe_key) DO NOTHING;
 ");
             command.Parameters.AddWithValue("@status", OrderStatusMapper.StatusToString(status));
             command.Parameters.AddWithValue("@shipped_status", OrderStatusMapper.StatusToString(OrderStatus.Shipped));
@@ -16617,6 +16621,7 @@ RETURNING id;
 
     public void LockNormalizedHus(IReadOnlyCollection<string> normalizedHus)
     {
+        using var lockTiming = OperationTimings.Measure("hu_advisory_lock");
         if (_transaction == null)
         {
             throw new InvalidOperationException("HU lock разрешён только внутри транзакции.");
@@ -17612,10 +17617,10 @@ LIMIT 1;";
     {
         // One catalog read replaces dozens of per-column round trips and must never
         // mutate schema: migrations are an explicit operator action, not WPF startup.
-        var tables = new HashSet<string>(StringComparer.OrdinalIgnoreCase);
-        var columns = new HashSet<string>(StringComparer.OrdinalIgnoreCase);
-        var nullableColumns = new HashSet<string>(StringComparer.OrdinalIgnoreCase);
-        var constraints = new HashSet<string>(StringComparer.OrdinalIgnoreCase);
+        var tables = new HashSet<string>(StringComparer.Ordinal);
+        var columns = new HashSet<(string Table, string Column)>();
+        var nullableColumns = new HashSet<(string Table, string Column)>();
+        var constraints = new HashSet<(string Table, string Constraint)>();
 
         using (var command = connection.CreateCommand())
         {
@@ -17646,7 +17651,7 @@ WHERE n.nspname = current_schema();";
                         tables.Add(table);
                         break;
                     case "COLUMN":
-                        var key = $"{table}.{member}";
+                        var key = (table, member);
                         columns.Add(key);
                         if (string.Equals(reader.GetString(3), "YES", StringComparison.OrdinalIgnoreCase))
                         {
@@ -17654,7 +17659,7 @@ WHERE n.nspname = current_schema();";
                         }
                         break;
                     case "CONSTRAINT":
-                        constraints.Add($"{table}.{member}");
+                        constraints.Add((table, member));
                         break;
                 }
             }
@@ -17697,8 +17702,8 @@ WHERE n.nspname = current_schema();";
             "warehouse_action_lines",
             "warehouse_tasks",
             "warehouse_task_lines",
-            "warehouse_task_events"
-        
+            "warehouse_task_events",
+            "business_notifications"
         };
 
         foreach (var table in requiredTables)
@@ -17742,6 +17747,8 @@ WHERE n.nspname = current_schema();";
             ("marking_code", "receipt_doc_id"),
             ("marking_code", "receipt_line_id"),
             ("orders", "order_type"),
+            ("orders", "notification_revision"),
+            ("business_notifications", "payload"),
             ("orders", "bind_reserved_stock"),
             ("doc_lines", "replaces_line_id"),
             ("doc_lines", "pack_single_hu"),
@@ -17763,18 +17770,18 @@ WHERE n.nspname = current_schema();";
 
         foreach (var (table, column) in requiredColumns)
         {
-            if (!columns.Contains($"{table}.{column}"))
+            if (!columns.Contains((table, column)))
             {
                 throw new InvalidOperationException($"Database schema is outdated. Missing column '{table}.{column}'. Run deploy/scripts/migrate.sh.");
             }
         }
 
-        if (!nullableColumns.Contains("marking_order.order_id"))
+        if (!nullableColumns.Contains(("marking_order", "order_id")))
         {
             throw new InvalidOperationException("Database schema is outdated. 'marking_order.order_id' must be nullable. Run deploy/scripts/migrate.sh.");
         }
 
-        if (!constraints.Contains("orders.ck_orders_terminal_partial_outbound_false"))
+        if (!constraints.Contains(("orders", "ck_orders_terminal_partial_outbound_false")))
         {
             throw new InvalidOperationException("Database schema is outdated. Missing constraint 'ck_orders_terminal_partial_outbound_false'. Run deploy/scripts/migrate.sh.");
         }
@@ -18619,6 +18626,79 @@ RETURNING id;");
             command.Parameters.AddWithValue("@applied_order_id", request.AppliedOrderId.HasValue ? request.AppliedOrderId.Value : DBNull.Value);
             return (long)(command.ExecuteScalar() ?? 0L);
         });
+    }
+
+    public OrderRequestIdempotencyResult? FindCreateOrderRequest(
+        Guid requestKey, string payloadHash, string? actorLogin, string? actorDeviceId)
+    {
+        return WithConnection(connection =>
+            FindCreateOrderRequestOnConnection(connection, requestKey, payloadHash, actorLogin, actorDeviceId));
+    }
+
+    public OrderRequestIdempotencyResult AddCreateOrderRequest(
+        OrderRequest request, Guid requestKey, string payloadHash)
+    {
+        return WithConnection(connection =>
+        {
+            // The unique index serializes concurrent submissions of one operation key.
+            // ON CONFLICT does not mutate the original request or enqueue notifications.
+            using var command = CreateCommand(connection, @"
+INSERT INTO order_requests(
+    request_type, payload_json, status, created_at, created_by_login, created_by_device_id,
+    resolved_at, resolved_by, resolution_note, applied_order_id, client_request_key, client_payload_hash)
+VALUES(
+    @request_type, @payload_json, @status, @created_at, @created_by_login, @created_by_device_id,
+    @resolved_at, @resolved_by, @resolution_note, @applied_order_id, @client_request_key, @client_payload_hash)
+ON CONFLICT (client_request_key) DO NOTHING
+RETURNING id;");
+            command.Parameters.AddWithValue("@request_type", request.RequestType);
+            command.Parameters.AddWithValue("@payload_json", request.PayloadJson);
+            command.Parameters.AddWithValue("@status", string.IsNullOrWhiteSpace(request.Status) ? OrderRequestStatus.Pending : request.Status.Trim());
+            command.Parameters.AddWithValue("@created_at", ToDbDate(request.CreatedAt));
+            command.Parameters.AddWithValue("@created_by_login", string.IsNullOrWhiteSpace(request.CreatedByLogin) ? DBNull.Value : request.CreatedByLogin.Trim());
+            command.Parameters.AddWithValue("@created_by_device_id", string.IsNullOrWhiteSpace(request.CreatedByDeviceId) ? DBNull.Value : request.CreatedByDeviceId.Trim());
+            command.Parameters.AddWithValue("@resolved_at", request.ResolvedAt.HasValue ? ToDbDate(request.ResolvedAt.Value) : DBNull.Value);
+            command.Parameters.AddWithValue("@resolved_by", string.IsNullOrWhiteSpace(request.ResolvedBy) ? DBNull.Value : request.ResolvedBy);
+            command.Parameters.AddWithValue("@resolution_note", string.IsNullOrWhiteSpace(request.ResolutionNote) ? DBNull.Value : request.ResolutionNote);
+            command.Parameters.AddWithValue("@applied_order_id", request.AppliedOrderId.HasValue ? request.AppliedOrderId.Value : DBNull.Value);
+            command.Parameters.AddWithValue("@client_request_key", requestKey);
+            command.Parameters.AddWithValue("@client_payload_hash", payloadHash);
+            var insertedId = command.ExecuteScalar();
+            if (insertedId != null && insertedId != DBNull.Value)
+            {
+                return new OrderRequestIdempotencyResult(
+                    Convert.ToInt64(insertedId), request.Status, true, false);
+            }
+
+            // After ON CONFLICT waits for the winner to commit, a fresh READ COMMITTED
+            // statement can safely retrieve its row and verify actor/payload identity.
+            return FindCreateOrderRequestOnConnection(
+                       connection, requestKey, payloadHash, request.CreatedByLogin, request.CreatedByDeviceId)
+                   ?? throw new InvalidOperationException("IDEMPOTENCY_RESULT_NOT_FOUND");
+        });
+    }
+
+    private OrderRequestIdempotencyResult? FindCreateOrderRequestOnConnection(
+        NpgsqlConnection connection, Guid requestKey, string payloadHash,
+        string? actorLogin, string? actorDeviceId)
+    {
+        using var command = CreateCommand(connection, @"
+SELECT id, status, request_type, client_payload_hash, created_by_login, created_by_device_id
+FROM order_requests WHERE client_request_key = @client_request_key;");
+        command.Parameters.AddWithValue("@client_request_key", requestKey);
+        using var reader = command.ExecuteReader();
+        if (!reader.Read())
+        {
+            return null;
+        }
+
+        var valid = string.Equals(reader.GetString(2), OrderRequestType.CreateOrder, StringComparison.Ordinal)
+            && string.Equals(reader.IsDBNull(3) ? null : reader.GetString(3), payloadHash, StringComparison.Ordinal)
+            && string.Equals(reader.IsDBNull(4) ? null : reader.GetString(4), actorLogin?.Trim(), StringComparison.Ordinal)
+            && string.Equals(reader.IsDBNull(5) ? null : reader.GetString(5), actorDeviceId?.Trim(), StringComparison.Ordinal);
+        return valid
+            ? new OrderRequestIdempotencyResult(reader.GetInt64(0), reader.GetString(1), false, false)
+            : new OrderRequestIdempotencyResult(0, "", false, true);
     }
 
     public IReadOnlyList<OrderRequest> GetOrderRequests(bool includeResolved)
