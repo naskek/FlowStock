@@ -1,5 +1,6 @@
 using System.Net;
 using System.Net.Http.Json;
+using System.Reflection;
 using System.Runtime.ExceptionServices;
 using FlowStock.Core.Abstractions;
 using FlowStock.Core.Models;
@@ -34,6 +35,8 @@ public sealed class SetOrderStatusPostgresRegressionTests
         await RunInRollbackTransactionAsync(connectionString, async scopedStore =>
         {
             var fixture = SeedInternalOrderWithDraftProductionReceiptPallet(scopedStore, palletStatus);
+            var pallet = Assert.Single(scopedStore.GetProductionPalletsByDoc(fixture.PrdDocId));
+            AssertFixturePalletRows(scopedStore, pallet, expectedPresent: true);
 
             await using var host = await PostgresOrderStatusHost.StartAsync(scopedStore);
             var payload = await SetOrderStatusHttpApi.ChangeAsync(host.Client, fixture.OrderId, "CANCELLED");
@@ -43,7 +46,7 @@ public sealed class SetOrderStatusPostgresRegressionTests
             Assert.Null(scopedStore.GetDoc(fixture.PrdDocId));
             Assert.Empty(scopedStore.GetDocLines(fixture.PrdDocId));
             Assert.Empty(scopedStore.GetProductionPalletsByDoc(fixture.PrdDocId));
-            AssertNoProductionPalletLinesWithNullDocLineId(connectionString);
+            AssertFixturePalletRows(scopedStore, pallet, expectedPresent: false);
         });
     }
 
@@ -63,6 +66,7 @@ public sealed class SetOrderStatusPostgresRegressionTests
             Assert.True(mixed.IsMixedPallet);
             Assert.Equal(2, mixed.Lines.Count);
             Assert.All(mixed.Lines, line => Assert.True(line.DocLineId > 0));
+            AssertFixturePalletRows(scopedStore, mixed, expectedPresent: true);
 
             await using var host = await PostgresOrderStatusHost.StartAsync(scopedStore);
             var payload = await SetOrderStatusHttpApi.ChangeAsync(host.Client, fixture.OrderId, "CANCELLED");
@@ -72,7 +76,7 @@ public sealed class SetOrderStatusPostgresRegressionTests
             Assert.Null(scopedStore.GetDoc(fixture.PrdDocId));
             Assert.Empty(scopedStore.GetDocLines(fixture.PrdDocId));
             Assert.Empty(scopedStore.GetProductionPalletsByDoc(fixture.PrdDocId));
-            AssertNoProductionPalletLinesWithNullDocLineId(connectionString);
+            AssertFixturePalletRows(scopedStore, mixed, expectedPresent: false);
         });
     }
 
@@ -283,13 +287,36 @@ public sealed class SetOrderStatusPostgresRegressionTests
         return new DraftPrdPalletFixture(orderId, docId, firstItemId, locationId, huCode);
     }
 
-    private static void AssertNoProductionPalletLinesWithNullDocLineId(string connectionString)
+    private static void AssertFixturePalletRows(IDataStore scopedStore, ProductionPallet pallet, bool expectedPresent)
     {
-        using var connection = new NpgsqlConnection(connectionString);
-        connection.Open();
-        using var command = connection.CreateCommand();
-        command.CommandText = "SELECT COUNT(*) FROM production_pallet_lines WHERE doc_line_id IS NULL;";
-        Assert.Equal(0L, Convert.ToInt64(command.ExecuteScalar()));
+        // The API and seed run inside the same rollback-only transaction. A second
+        // connection cannot observe their uncommitted changes. Inspect the existing
+        // transaction in this test helper rather than exposing a raw-SQL runtime API.
+        var store = Assert.IsType<PostgresDataStore>(scopedStore);
+        var transactionField = typeof(PostgresDataStore).GetField("_transaction", BindingFlags.Instance | BindingFlags.NonPublic);
+        Assert.NotNull(transactionField);
+        var transaction = Assert.IsType<NpgsqlTransaction>(transactionField.GetValue(store));
+        var connection = Assert.IsType<NpgsqlConnection>(transaction.Connection);
+        var componentIds = pallet.Lines.Select(line => line.Id).ToArray();
+        Assert.True(pallet.Id > 0);
+        Assert.NotEmpty(componentIds);
+        Assert.All(componentIds, id => Assert.True(id > 0));
+
+        using var command = new NpgsqlCommand("""
+SELECT
+    (SELECT COUNT(*) FROM production_pallets WHERE id = @pallet_id),
+    (SELECT COUNT(*) FROM production_pallet_lines
+     WHERE production_pallet_id = @pallet_id OR id = ANY(@component_ids)),
+    (SELECT COUNT(*) FROM production_pallet_lines
+     WHERE (production_pallet_id = @pallet_id OR id = ANY(@component_ids)) AND doc_line_id IS NULL);
+""", connection, transaction);
+        command.Parameters.AddWithValue("@pallet_id", pallet.Id);
+        command.Parameters.AddWithValue("@component_ids", componentIds);
+        using var reader = command.ExecuteReader();
+        Assert.True(reader.Read());
+        Assert.Equal(expectedPresent ? 1L : 0L, reader.GetInt64(0));
+        Assert.Equal(expectedPresent ? (long)componentIds.Length : 0L, reader.GetInt64(1));
+        Assert.Equal(0L, reader.GetInt64(2));
     }
 
     private static void EnsureAtLeastOneLocation(IDataStore store)
