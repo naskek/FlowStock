@@ -4139,7 +4139,16 @@ LIMIT 1;
     {
         WithConnection(connection =>
         {
-            using (var ledgerGuard = CreateCommand(connection, "SELECT 1 FROM ledger WHERE doc_id = @doc_id LIMIT 1;"))
+            using (var ledgerGuard = CreateCommand(connection, @"
+SELECT 1
+FROM ledger l
+WHERE l.doc_id = @doc_id
+   OR EXISTS (
+       SELECT 1 FROM production_pallets pp
+       WHERE pp.prd_doc_id = @doc_id
+         AND UPPER(BTRIM(pp.hu_code)) = UPPER(BTRIM(COALESCE(l.hu_code, l.hu, '')))
+   )
+LIMIT 1;"))
             {
                 ledgerGuard.Parameters.AddWithValue("@doc_id", docId);
                 if (ledgerGuard.ExecuteScalar() != null)
@@ -4154,14 +4163,28 @@ FROM production_pallets pp
 LEFT JOIN production_pallet_lines pll ON pll.production_pallet_id = pp.id
 WHERE pp.prd_doc_id = @doc_id
   AND (
-      pp.status NOT IN (@planned_status, @cancelled_status)
+      pp.status NOT IN (@planned_status, @printed_status, @cancelled_status)
+      OR pp.filled_at IS NOT NULL
       OR COALESCE(pll.filled_qty, 0) > @qty_tolerance
+      OR pll.filled_at IS NOT NULL
   )
+UNION ALL
+SELECT 1
+FROM production_pallet_filling_adjustments a
+WHERE a.source_prd_doc_id = @doc_id
+   OR a.replacement_prd_doc_id = @doc_id
+   OR a.cor_doc_id = @doc_id
+   OR EXISTS (
+       SELECT 1 FROM production_pallets pp
+       WHERE pp.prd_doc_id = @doc_id
+         AND pp.id IN (a.source_pallet_id, a.root_pallet_id, a.replacement_pallet_id)
+   )
 LIMIT 1;
 "))
             {
                 factsGuard.Parameters.AddWithValue("@doc_id", docId);
                 factsGuard.Parameters.AddWithValue("@planned_status", ProductionPalletStatus.Planned);
+                factsGuard.Parameters.AddWithValue("@printed_status", ProductionPalletStatus.Printed);
                 factsGuard.Parameters.AddWithValue("@cancelled_status", ProductionPalletStatus.Cancelled);
                 factsGuard.Parameters.AddWithValue("@qty_tolerance", StockQuantityRules.QtyTolerance);
                 if (factsGuard.ExecuteScalar() != null)
@@ -4170,20 +4193,51 @@ LIMIT 1;
                 }
             }
 
+            // PRINTED is a label state, not a production fact. Retire only unused
+            // plan-owned HUs; the sequence is not reset and the printed label cannot
+            // resolve to an active production pallet after the plan is removed.
             using (var detachPlan = CreateCommand(connection, @"
+DELETE FROM hus h
+USING production_pallets pp
+WHERE pp.prd_doc_id = @doc_id
+  AND pp.status IN (@planned_status, @printed_status, @cancelled_status)
+  AND h.created_by = @plan_created_by
+  AND h.status = 'OPEN'
+  AND UPPER(BTRIM(h.hu_code)) = UPPER(BTRIM(pp.hu_code))
+  AND NOT EXISTS (
+      SELECT 1 FROM ledger l
+      WHERE UPPER(BTRIM(COALESCE(l.hu_code, l.hu, ''))) = UPPER(BTRIM(h.hu_code))
+  )
+  AND NOT EXISTS (
+      SELECT 1 FROM km_code k WHERE k.hu_id = h.id
+  )
+  AND NOT EXISTS (
+      SELECT 1 FROM doc_lines dl
+      WHERE dl.doc_id <> @doc_id
+        AND (UPPER(BTRIM(COALESCE(dl.to_hu, ''))) = UPPER(BTRIM(h.hu_code))
+             OR UPPER(BTRIM(COALESCE(dl.from_hu, ''))) = UPPER(BTRIM(h.hu_code)))
+  )
+  AND NOT EXISTS (
+      SELECT 1 FROM production_pallets other
+      WHERE other.prd_doc_id <> @doc_id
+        AND UPPER(BTRIM(other.hu_code)) = UPPER(BTRIM(h.hu_code))
+  );
+
 DELETE FROM production_pallet_lines pll
 USING production_pallets pp
 WHERE pp.id = pll.production_pallet_id
   AND pp.prd_doc_id = @doc_id
-  AND pp.status IN (@planned_status, @cancelled_status);
+  AND pp.status IN (@planned_status, @printed_status, @cancelled_status);
 
 DELETE FROM production_pallets
 WHERE prd_doc_id = @doc_id
-  AND status IN (@planned_status, @cancelled_status);
+  AND status IN (@planned_status, @printed_status, @cancelled_status);
 "))
             {
                 detachPlan.Parameters.AddWithValue("@doc_id", docId);
                 detachPlan.Parameters.AddWithValue("@planned_status", ProductionPalletStatus.Planned);
+                detachPlan.Parameters.AddWithValue("@printed_status", ProductionPalletStatus.Printed);
+                detachPlan.Parameters.AddWithValue("@plan_created_by", "PRODUCTION-PALLET-PLAN");
                 detachPlan.Parameters.AddWithValue("@cancelled_status", ProductionPalletStatus.Cancelled);
                 detachPlan.ExecuteNonQuery();
             }
