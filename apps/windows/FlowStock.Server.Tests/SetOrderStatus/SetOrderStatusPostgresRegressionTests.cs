@@ -272,6 +272,117 @@ VALUES ('CORRECT_FILLED', @request_id, 'test', @pallet_id, @doc_id,
         });
     }
 
+    [Fact]
+    public async Task CancelCustomerOrder_RevalidatesExistingPlansWithoutAllocatingNewReservations()
+    {
+        var connectionString = ResolvePostgresTestConnectionString();
+        if (connectionString == null)
+        {
+            return;
+        }
+
+        await RunInRollbackTransactionAsync(connectionString, async scopedStore =>
+        {
+            EnsureAtLeastOneLocation(scopedStore);
+            var suffix = DateTime.UtcNow.Ticks.ToString();
+            var partnerId = scopedStore.AddPartner(new Partner
+            {
+                Name = $"Plan refresh customer {suffix}", PartnerRole = "CLIENT", CreatedAt = DateTime.UtcNow
+            });
+            var itemTypeId = scopedStore.AddItemType(new ItemType
+            {
+                Name = $"Plan refresh {suffix}", Code = $"PLAN-{suffix}", IsActive = true, EnableOrderReservation = true
+            });
+            var itemId = scopedStore.AddItem(new Item
+            {
+                Name = $"Plan refresh item {suffix}", BaseUom = "шт", ItemTypeId = itemTypeId, MaxQtyPerHu = 600
+            });
+            var locationId = scopedStore.GetLocations().First().Id;
+
+            (long OrderId, long LineId) SeedOrder(
+                string name, OrderType type = OrderType.Customer,
+                OrderStatus status = OrderStatus.InProgress, bool useReservedStock = true)
+            {
+                var id = scopedStore.AddOrder(new Order
+                {
+                    OrderRef = $"T-264-{name}-{suffix[^6..]}",
+                    Type = type, Status = status, CreatedAt = DateTime.UtcNow,
+                    PartnerId = type == OrderType.Customer ? partnerId : null,
+                    UseReservedStock = useReservedStock
+                });
+                var lineId = scopedStore.AddOrderLine(new OrderLine
+                {
+                    OrderId = id, ItemId = itemId, QtyOrdered = 600,
+                    ProductionPurpose = type == OrderType.Customer
+                        ? ProductionLinePurpose.CustomerOrder : ProductionLinePurpose.InternalStock
+                });
+                return (id, lineId);
+            }
+
+            void SeedPlan((long OrderId, long LineId) fixture, string? hu)
+            {
+                scopedStore.ReplaceOrderReceiptPlanLines(fixture.OrderId, [
+                    new OrderReceiptPlanLine
+                    {
+                        OrderId = fixture.OrderId, OrderLineId = fixture.LineId, ItemId = itemId,
+                        QtyPlanned = 600, ToHu = hu, ToLocationId = locationId, SortOrder = 0
+                    }
+                ]);
+            }
+
+            var target = SeedOrder("target");
+            var reserved = SeedOrder("reserved");
+            var empty = SeedOrder("empty");
+            var stale = SeedOrder("stale", status: OrderStatus.Cancelled);
+            var invalid = SeedOrder("invalid");
+            var disabled = SeedOrder("disabled", useReservedStock: false);
+            var internalOrder = SeedOrder("internal", type: OrderType.Internal, useReservedStock: false);
+            var targetHu = $"HU-T-{suffix}";
+            var reservedHu = $"HU-R-{suffix}";
+            var disabledHu = $"HU-D-{suffix}";
+            var internalHu = $"HU-I-{suffix}";
+            SeedPlan(target, targetHu);
+            SeedPlan(reserved, reservedHu);
+            SeedPlan(stale, $"HU-S-{suffix}");
+            SeedPlan(invalid, null); // Legacy plan without a concrete HU must still be visited.
+            SeedPlan(disabled, disabledHu);
+            SeedPlan(internalOrder, internalHu);
+
+            var scope = Assert.IsAssignableFrom<ICustomerReceiptPlanRefreshScopeStore>(scopedStore);
+            var candidates = scope.GetCustomerOrderIdsWithReceiptPlans();
+            Assert.Contains(target.OrderId, candidates);
+            Assert.Contains(reserved.OrderId, candidates);
+            Assert.Contains(stale.OrderId, candidates);
+            Assert.Contains(invalid.OrderId, candidates);
+            Assert.Contains(disabled.OrderId, candidates);
+            Assert.DoesNotContain(empty.OrderId, candidates);
+            Assert.DoesNotContain(internalOrder.OrderId, candidates);
+
+            await using var host = await PostgresOrderStatusHost.StartAsync(scopedStore);
+            var payload = await SetOrderStatusHttpApi.ChangeAsync(host.Client, target.OrderId, "CANCELLED");
+            Assert.True(payload.Ok);
+            Assert.Equal(OrderStatus.Cancelled, scopedStore.GetOrder(target.OrderId)?.Status);
+            Assert.Empty(scopedStore.GetOrderReceiptPlanLines(target.OrderId));
+            Assert.Empty(scopedStore.GetOrderReceiptPlanLines(empty.OrderId));
+            Assert.Empty(scopedStore.GetOrderReceiptPlanLines(stale.OrderId));
+            Assert.Empty(scopedStore.GetOrderReceiptPlanLines(invalid.OrderId));
+
+            var preserved = Assert.Single(scopedStore.GetOrderReceiptPlanLines(reserved.OrderId));
+            Assert.Equal(reservedHu, preserved.ToHu);
+            Assert.Equal(reserved.LineId, preserved.OrderLineId);
+            Assert.Equal(itemId, preserved.ItemId);
+            Assert.Equal(600d, preserved.QtyPlanned);
+            Assert.Equal(locationId, preserved.ToLocationId);
+            Assert.Equal(disabledHu, Assert.Single(scopedStore.GetOrderReceiptPlanLines(disabled.OrderId)).ToHu);
+            Assert.Equal(internalHu, Assert.Single(scopedStore.GetOrderReceiptPlanLines(internalOrder.OrderId)).ToHu);
+
+            var repeated = await SetOrderStatusHttpApi.ChangeAsync(host.Client, target.OrderId, "CANCELLED");
+            Assert.True(repeated.Ok);
+            Assert.Empty(scopedStore.GetOrderReceiptPlanLines(target.OrderId));
+            Assert.Equal(preserved.Id, Assert.Single(scopedStore.GetOrderReceiptPlanLines(reserved.OrderId)).Id);
+        });
+    }
+
     private static async Task AssertPalletFactsBlockCancellation(IDataStore scopedStore, DraftPrdPalletFixture fixture, ProductionPallet pallet)
     {
         await using var host = await PostgresOrderStatusHost.StartAsync(scopedStore);

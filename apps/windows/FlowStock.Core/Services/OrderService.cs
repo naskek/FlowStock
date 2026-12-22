@@ -1616,7 +1616,16 @@ public sealed class OrderService
         store.UpdateOrderStatus(orderId, OrderStatus.Cancelled);
         if (existing.Type == OrderType.Customer)
         {
-            TryRefreshCustomerReceiptPlans(store);
+            // CUSTOMER refresh only validates/trims existing plans; it never
+            // creates a reservation for an order without plan lines.
+            if (store is ICustomerReceiptPlanRefreshScopeStore scopeStore)
+            {
+                RefreshCustomerReceiptPlansCore(store, scopeStore.GetCustomerOrderIdsWithReceiptPlans());
+            }
+            else
+            {
+                TryRefreshCustomerReceiptPlans(store);
+            }
         }
     }
 
