@@ -5455,18 +5455,21 @@ internal sealed class CloseDocumentHarness
 
     private void DetachRemovableProductionPalletPlanForDraftReceiptCancelInHarness(long docId)
     {
-        if (_postedLedger.Any(entry => entry.DocId == docId))
+        var targetPallets = _productionPallets.Values
+            .Where(pallet => pallet.PrdDocId == docId)
+            .ToArray();
+        if (_postedLedger.Any(entry => entry.DocId == docId
+                || targetPallets.Any(pallet => string.Equals(NormalizeHu(entry.HuCode), NormalizeHu(pallet.HuCode), StringComparison.Ordinal))))
         {
             throw new InvalidOperationException("Нельзя отменить заказ: по черновику выпуска уже есть движения склада.");
         }
 
-        var targetPallets = _productionPallets.Values
-            .Where(pallet => pallet.PrdDocId == docId)
-            .ToArray();
         if (targetPallets.Any(pallet =>
                 !string.Equals(pallet.Status, ProductionPalletStatus.Planned, StringComparison.OrdinalIgnoreCase)
+                && !string.Equals(pallet.Status, ProductionPalletStatus.Printed, StringComparison.OrdinalIgnoreCase)
                 && !string.Equals(pallet.Status, ProductionPalletStatus.Cancelled, StringComparison.OrdinalIgnoreCase))
-            || targetPallets.Any(pallet => pallet.Lines.Any(line => line.FilledQty > StockQuantityRules.QtyTolerance)))
+            || targetPallets.Any(pallet => pallet.FilledAt.HasValue
+                || pallet.Lines.Any(line => line.FilledAt.HasValue || line.FilledQty > StockQuantityRules.QtyTolerance)))
         {
             throw new InvalidOperationException("Нельзя отменить заказ: по черновику выпуска есть фактические паллеты.");
         }

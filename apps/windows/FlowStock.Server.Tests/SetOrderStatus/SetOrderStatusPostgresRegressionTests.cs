@@ -22,9 +22,12 @@ namespace FlowStock.Server.Tests.SetOrderStatus;
 public sealed class SetOrderStatusPostgresRegressionTests
 {
     [Theory]
-    [InlineData(ProductionPalletStatus.Cancelled)]
-    [InlineData(ProductionPalletStatus.Planned)]
-    public async Task CancelInternalOrder_WithRemovableDraftPrdPalletDocLineTails_Succeeds(string palletStatus)
+    [InlineData(OrderType.Internal, ProductionPalletStatus.Cancelled)]
+    [InlineData(OrderType.Internal, ProductionPalletStatus.Planned)]
+    [InlineData(OrderType.Internal, ProductionPalletStatus.Printed)]
+    [InlineData(OrderType.Customer, ProductionPalletStatus.Planned)]
+    [InlineData(OrderType.Customer, ProductionPalletStatus.Printed)]
+    public async Task CancelOrder_WithRemovableDraftPrdPalletDocLineTails_Succeeds(OrderType orderType, string palletStatus)
     {
         var connectionString = ResolvePostgresTestConnectionString();
         if (connectionString == null)
@@ -34,9 +37,20 @@ public sealed class SetOrderStatusPostgresRegressionTests
 
         await RunInRollbackTransactionAsync(connectionString, async scopedStore =>
         {
-            var fixture = SeedInternalOrderWithDraftProductionReceiptPallet(scopedStore, palletStatus);
+            var fixture = SeedOrderWithDraftProductionReceiptPallet(scopedStore, palletStatus, orderType);
             var pallet = Assert.Single(scopedStore.GetProductionPalletsByDoc(fixture.PrdDocId));
             AssertFixturePalletRows(scopedStore, pallet, expectedPresent: true);
+            Assert.NotNull(scopedStore.GetHuByCode(fixture.HuCode));
+            Assert.Null(pallet.FilledAt);
+            Assert.All(pallet.Lines, line =>
+            {
+                Assert.Equal(0d, line.FilledQty);
+                Assert.Null(line.FilledAt);
+            });
+            if (palletStatus == ProductionPalletStatus.Printed)
+            {
+                Assert.NotNull(pallet.PrintedAt);
+            }
 
             await using var host = await PostgresOrderStatusHost.StartAsync(scopedStore);
             var payload = await SetOrderStatusHttpApi.ChangeAsync(host.Client, fixture.OrderId, "CANCELLED");
@@ -47,11 +61,20 @@ public sealed class SetOrderStatusPostgresRegressionTests
             Assert.Empty(scopedStore.GetDocLines(fixture.PrdDocId));
             Assert.Empty(scopedStore.GetProductionPalletsByDoc(fixture.PrdDocId));
             AssertFixturePalletRows(scopedStore, pallet, expectedPresent: false);
+            Assert.Null(scopedStore.GetProductionPalletByHu(fixture.HuCode));
+            Assert.Null(scopedStore.GetHuByCode(fixture.HuCode));
+            Assert.True((await SetOrderStatusHttpApi.ChangeAsync(host.Client, fixture.OrderId, "CANCELLED")).Ok);
+            Assert.Equal(OrderStatus.Cancelled, scopedStore.GetOrder(fixture.OrderId)?.Status);
+            Assert.Null(scopedStore.GetDoc(fixture.PrdDocId));
+            Assert.NotEqual(fixture.HuCode, scopedStore.CreateProductionPalletHuCode("PRODUCTION-PALLET-PLAN"));
         });
     }
 
-    [Fact]
-    public async Task CancelInternalOrder_WithMixedProductionPalletLines_SucceedsWithoutOrphans()
+    [Theory]
+    [InlineData(OrderType.Internal, ProductionPalletStatus.Planned)]
+    [InlineData(OrderType.Internal, ProductionPalletStatus.Printed)]
+    [InlineData(OrderType.Customer, ProductionPalletStatus.Printed)]
+    public async Task CancelOrder_WithMixedProductionPalletLines_SucceedsWithoutOrphans(OrderType orderType, string palletStatus)
     {
         var connectionString = ResolvePostgresTestConnectionString();
         if (connectionString == null)
@@ -61,8 +84,20 @@ public sealed class SetOrderStatusPostgresRegressionTests
 
         await RunInRollbackTransactionAsync(connectionString, async scopedStore =>
         {
-            var fixture = SeedInternalOrderWithDraftMixedProductionPallet(scopedStore);
+            var fixture = SeedOrderWithDraftMixedProductionPallet(scopedStore, orderType);
             var mixed = Assert.Single(scopedStore.GetProductionPalletsByDoc(fixture.PrdDocId));
+            if (palletStatus == ProductionPalletStatus.Printed)
+            {
+                Assert.Equal(1, scopedStore.MarkProductionPalletsPrinted(fixture.OrderId, [mixed.Id], DateTime.UtcNow));
+                mixed = Assert.Single(scopedStore.GetProductionPalletsByDoc(fixture.PrdDocId));
+                Assert.NotNull(mixed.PrintedAt);
+            }
+            Assert.Equal(palletStatus, mixed.Status);
+            Assert.All(mixed.Lines, line =>
+            {
+                Assert.Equal(0d, line.FilledQty);
+                Assert.Null(line.FilledAt);
+            });
             Assert.True(mixed.IsMixedPallet);
             Assert.Equal(2, mixed.Lines.Count);
             Assert.All(mixed.Lines, line => Assert.True(line.DocLineId > 0));
@@ -77,6 +112,9 @@ public sealed class SetOrderStatusPostgresRegressionTests
             Assert.Empty(scopedStore.GetDocLines(fixture.PrdDocId));
             Assert.Empty(scopedStore.GetProductionPalletsByDoc(fixture.PrdDocId));
             AssertFixturePalletRows(scopedStore, mixed, expectedPresent: false);
+            Assert.Null(scopedStore.GetProductionPalletByHu(fixture.HuCode));
+            Assert.Null(scopedStore.GetHuByCode(fixture.HuCode));
+            Assert.True((await SetOrderStatusHttpApi.ChangeAsync(host.Client, fixture.OrderId, "CANCELLED")).Ok);
         });
     }
 
@@ -91,7 +129,7 @@ public sealed class SetOrderStatusPostgresRegressionTests
 
         await RunInRollbackTransactionAsync(connectionString, async scopedStore =>
         {
-            var fixture = SeedInternalOrderWithDraftProductionReceiptPallet(scopedStore, ProductionPalletStatus.Filled);
+            var fixture = SeedOrderWithDraftProductionReceiptPallet(scopedStore, ProductionPalletStatus.Filled);
 
             await using var host = await PostgresOrderStatusHost.StartAsync(scopedStore);
             using var response = await host.Client.PostAsJsonAsync(
@@ -106,8 +144,10 @@ public sealed class SetOrderStatusPostgresRegressionTests
         });
     }
 
-    [Fact]
-    public async Task CancelInternalOrder_WithDraftPrdLedgerRows_ReturnsBusinessBadRequest()
+    [Theory]
+    [InlineData(ProductionPalletStatus.Planned)]
+    [InlineData(ProductionPalletStatus.Printed)]
+    public async Task CancelInternalOrder_WithDraftPrdLedgerRows_ReturnsBusinessBadRequest(string palletStatus)
     {
         var connectionString = ResolvePostgresTestConnectionString();
         if (connectionString == null)
@@ -117,7 +157,7 @@ public sealed class SetOrderStatusPostgresRegressionTests
 
         await RunInRollbackTransactionAsync(connectionString, async scopedStore =>
         {
-            var fixture = SeedInternalOrderWithDraftProductionReceiptPallet(scopedStore, ProductionPalletStatus.Planned);
+            var fixture = SeedOrderWithDraftProductionReceiptPallet(scopedStore, palletStatus);
             scopedStore.AddLedgerEntry(new LedgerEntry
             {
                 Timestamp = DateTime.UtcNow,
@@ -141,9 +181,117 @@ public sealed class SetOrderStatusPostgresRegressionTests
         });
     }
 
-    private static DraftPrdPalletFixture SeedInternalOrderWithDraftProductionReceiptPallet(
+    [Theory]
+    [InlineData(OrderType.Internal)]
+    [InlineData(OrderType.Customer)]
+    public async Task CancelOrder_WithPrintedMixedPalletComponentProgress_IsRejected(OrderType orderType)
+    {
+        var connectionString = ResolvePostgresTestConnectionString();
+        if (connectionString == null)
+        {
+            return;
+        }
+
+        await RunInRollbackTransactionAsync(connectionString, async scopedStore =>
+        {
+            var fixture = SeedOrderWithDraftMixedProductionPallet(scopedStore, orderType);
+            var mixed = Assert.Single(scopedStore.GetProductionPalletsByDoc(fixture.PrdDocId));
+            Assert.Equal(1, scopedStore.MarkProductionPalletsPrinted(fixture.OrderId, [mixed.Id], DateTime.UtcNow));
+            Assert.Equal(1, scopedStore.MarkProductionPalletComponentsFilled(mixed.Id, [mixed.Lines[0].Id], DateTime.UtcNow));
+
+            await AssertPalletFactsBlockCancellation(scopedStore, fixture, mixed);
+            var unchanged = Assert.Single(scopedStore.GetProductionPalletsByDoc(fixture.PrdDocId));
+            Assert.Equal(ProductionPalletStatus.Printed, unchanged.Status);
+            Assert.Equal(mixed.Lines[0].PlannedQty, unchanged.Lines.Single(line => line.Id == mixed.Lines[0].Id).FilledQty);
+        });
+    }
+
+    [Theory]
+    [InlineData(true)]
+    [InlineData(false)]
+    public async Task CancelOrder_WithPrintedPalletFillTimestampAndZeroQty_IsRejected(bool parentTimestamp)
+    {
+        var connectionString = ResolvePostgresTestConnectionString();
+        if (connectionString == null)
+        {
+            return;
+        }
+
+        await RunInRollbackTransactionAsync(connectionString, async scopedStore =>
+        {
+            var fixture = SeedOrderWithDraftProductionReceiptPallet(scopedStore, ProductionPalletStatus.Printed);
+            var pallet = Assert.Single(scopedStore.GetProductionPalletsByDoc(fixture.PrdDocId));
+            var transaction = GetFixtureTransaction(scopedStore);
+            using (var command = new NpgsqlCommand(parentTimestamp
+                ? "UPDATE production_pallets SET filled_at = @filled_at WHERE id = @id"
+                : "UPDATE production_pallet_lines SET filled_at = @filled_at WHERE production_pallet_id = @id",
+                transaction.Connection, transaction))
+            {
+                command.Parameters.AddWithValue("@filled_at", DateTime.UtcNow.ToString("O"));
+                command.Parameters.AddWithValue("@id", pallet.Id);
+                Assert.Equal(1, command.ExecuteNonQuery());
+            }
+
+            await AssertPalletFactsBlockCancellation(scopedStore, fixture, pallet);
+            var unchanged = Assert.Single(scopedStore.GetProductionPalletsByDoc(fixture.PrdDocId));
+            Assert.Equal(0d, Assert.Single(unchanged.Lines).FilledQty);
+            Assert.NotNull(parentTimestamp ? unchanged.FilledAt : Assert.Single(unchanged.Lines).FilledAt);
+        });
+    }
+
+    [Fact]
+    public async Task CancelOrder_WithPrintedPalletLinkedToCorrectionHistory_IsRejected()
+    {
+        var connectionString = ResolvePostgresTestConnectionString();
+        if (connectionString == null)
+        {
+            return;
+        }
+
+        await RunInRollbackTransactionAsync(connectionString, async scopedStore =>
+        {
+            var fixture = SeedOrderWithDraftProductionReceiptPallet(scopedStore, ProductionPalletStatus.Printed);
+            var pallet = Assert.Single(scopedStore.GetProductionPalletsByDoc(fixture.PrdDocId));
+            var transaction = GetFixtureTransaction(scopedStore);
+            using (var command = new NpgsqlCommand("""
+INSERT INTO production_pallet_filling_adjustments
+    (action_type, request_id, payload_hash, replacement_pallet_id, replacement_prd_doc_id,
+     reason_code, reason_text, created_at)
+VALUES ('CORRECT_FILLED', @request_id, 'test', @pallet_id, @doc_id,
+        'ERRONEOUS_HU_FILL', 'test audit reference', @created_at);
+""", transaction.Connection, transaction))
+            {
+                command.Parameters.AddWithValue("@request_id", Guid.NewGuid());
+                command.Parameters.AddWithValue("@pallet_id", pallet.Id);
+                command.Parameters.AddWithValue("@doc_id", fixture.PrdDocId);
+                command.Parameters.AddWithValue("@created_at", DateTime.UtcNow.ToString("O"));
+                Assert.Equal(1, command.ExecuteNonQuery());
+            }
+
+            await AssertPalletFactsBlockCancellation(scopedStore, fixture, pallet);
+        });
+    }
+
+    private static async Task AssertPalletFactsBlockCancellation(IDataStore scopedStore, DraftPrdPalletFixture fixture, ProductionPallet pallet)
+    {
+        await using var host = await PostgresOrderStatusHost.StartAsync(scopedStore);
+        using var response = await host.Client.PostAsJsonAsync(
+            $"/api/orders/{fixture.OrderId}/status",
+            new SetOrderStatusRequest { Status = "CANCELLED" });
+        var payload = await SetOrderStatusHttpApi.ReadApiResultAsync(response, HttpStatusCode.BadRequest);
+        Assert.False(payload.Ok);
+        Assert.Equal("ORDER_CANCEL_PRD_HAS_PALLET_FACTS", payload.Error);
+        Assert.Equal(OrderStatus.InProgress, scopedStore.GetOrder(fixture.OrderId)?.Status);
+        Assert.Equal(DocStatus.Draft, scopedStore.GetDoc(fixture.PrdDocId)?.Status);
+        Assert.NotEmpty(scopedStore.GetDocLines(fixture.PrdDocId));
+        AssertFixturePalletRows(scopedStore, pallet, expectedPresent: true);
+        Assert.NotNull(scopedStore.GetHuByCode(fixture.HuCode));
+    }
+
+    private static DraftPrdPalletFixture SeedOrderWithDraftProductionReceiptPallet(
         IDataStore store,
-        string palletStatus)
+        string palletStatus,
+        OrderType orderType = OrderType.Internal)
     {
         EnsureAtLeastOneLocation(store);
         var suffix = DateTime.UtcNow.Ticks.ToString();
@@ -158,7 +306,10 @@ public sealed class SetOrderStatusPostgresRegressionTests
         var orderId = store.AddOrder(new Order
         {
             OrderRef = orderRef,
-            Type = OrderType.Internal,
+            Type = orderType,
+            PartnerId = orderType == OrderType.Customer
+                ? store.AddPartner(new Partner { Name = $"Test customer {suffix}", PartnerRole = "CLIENT", CreatedAt = DateTime.UtcNow })
+                : null,
             Status = OrderStatus.InProgress,
             CreatedAt = DateTime.UtcNow
         });
@@ -167,9 +318,9 @@ public sealed class SetOrderStatusPostgresRegressionTests
             OrderId = orderId,
             ItemId = itemId,
             QtyOrdered = 600,
-            ProductionPurpose = ProductionLinePurpose.InternalStock
+            ProductionPurpose = orderType == OrderType.Internal ? ProductionLinePurpose.InternalStock : ProductionLinePurpose.CustomerOrder
         });
-        var huCode = store.CreateProductionPalletHuCode("SET-ORDER-STATUS-REGRESSION");
+        var huCode = store.CreateProductionPalletHuCode("PRODUCTION-PALLET-PLAN");
         var docId = store.AddDoc(new Doc
         {
             DocRef = $"PRD-T-{suffix[^6..]}",
@@ -183,7 +334,7 @@ public sealed class SetOrderStatusPostgresRegressionTests
         {
             DocId = docId,
             OrderLineId = orderLineId,
-            ProductionPurpose = ProductionLinePurpose.InternalStock,
+            ProductionPurpose = orderType == OrderType.Internal ? ProductionLinePurpose.InternalStock : ProductionLinePurpose.CustomerOrder,
             ItemId = itemId,
             Qty = 600,
             ToLocationId = locationId,
@@ -198,6 +349,10 @@ public sealed class SetOrderStatusPostgresRegressionTests
         if (string.Equals(palletStatus, ProductionPalletStatus.Cancelled, StringComparison.OrdinalIgnoreCase))
         {
             Assert.Equal(1, store.CancelProductionPallets([pallet.Id]));
+        }
+        else if (string.Equals(palletStatus, ProductionPalletStatus.Printed, StringComparison.OrdinalIgnoreCase))
+        {
+            Assert.Equal(1, store.MarkProductionPalletsPrinted(orderId, [pallet.Id], DateTime.UtcNow));
         }
         else if (string.Equals(palletStatus, ProductionPalletStatus.Filled, StringComparison.OrdinalIgnoreCase))
         {
@@ -216,7 +371,7 @@ public sealed class SetOrderStatusPostgresRegressionTests
         return new DraftPrdPalletFixture(orderId, docId, itemId, locationId, huCode);
     }
 
-    private static DraftPrdPalletFixture SeedInternalOrderWithDraftMixedProductionPallet(IDataStore store)
+    private static DraftPrdPalletFixture SeedOrderWithDraftMixedProductionPallet(IDataStore store, OrderType orderType)
     {
         EnsureAtLeastOneLocation(store);
         var suffix = DateTime.UtcNow.Ticks.ToString();
@@ -227,7 +382,10 @@ public sealed class SetOrderStatusPostgresRegressionTests
         var orderId = store.AddOrder(new Order
         {
             OrderRef = orderRef,
-            Type = OrderType.Internal,
+            Type = orderType,
+            PartnerId = orderType == OrderType.Customer
+                ? store.AddPartner(new Partner { Name = $"Test customer {suffix}", PartnerRole = "CLIENT", CreatedAt = DateTime.UtcNow })
+                : null,
             Status = OrderStatus.InProgress,
             CreatedAt = DateTime.UtcNow
         });
@@ -236,7 +394,7 @@ public sealed class SetOrderStatusPostgresRegressionTests
             OrderId = orderId,
             ItemId = firstItemId,
             QtyOrdered = 200,
-            ProductionPurpose = ProductionLinePurpose.InternalStock,
+            ProductionPurpose = orderType == OrderType.Internal ? ProductionLinePurpose.InternalStock : ProductionLinePurpose.CustomerOrder,
             ProductionPalletGroup = "MIX-CANCEL"
         });
         var secondOrderLineId = store.AddOrderLine(new OrderLine
@@ -244,10 +402,10 @@ public sealed class SetOrderStatusPostgresRegressionTests
             OrderId = orderId,
             ItemId = secondItemId,
             QtyOrdered = 300,
-            ProductionPurpose = ProductionLinePurpose.InternalStock,
+            ProductionPurpose = orderType == OrderType.Internal ? ProductionLinePurpose.InternalStock : ProductionLinePurpose.CustomerOrder,
             ProductionPalletGroup = "MIX-CANCEL"
         });
-        var huCode = store.CreateProductionPalletHuCode("SET-ORDER-STATUS-MIXED-REGRESSION");
+        var huCode = store.CreateProductionPalletHuCode("PRODUCTION-PALLET-PLAN");
         var docId = store.AddDoc(new Doc
         {
             DocRef = $"PRD-MIX-{suffix[^6..]}",
@@ -261,7 +419,7 @@ public sealed class SetOrderStatusPostgresRegressionTests
         {
             DocId = docId,
             OrderLineId = firstOrderLineId,
-            ProductionPurpose = ProductionLinePurpose.InternalStock,
+            ProductionPurpose = orderType == OrderType.Internal ? ProductionLinePurpose.InternalStock : ProductionLinePurpose.CustomerOrder,
             ItemId = firstItemId,
             Qty = 200,
             ToLocationId = locationId,
@@ -272,7 +430,7 @@ public sealed class SetOrderStatusPostgresRegressionTests
         {
             DocId = docId,
             OrderLineId = secondOrderLineId,
-            ProductionPurpose = ProductionLinePurpose.InternalStock,
+            ProductionPurpose = orderType == OrderType.Internal ? ProductionLinePurpose.InternalStock : ProductionLinePurpose.CustomerOrder,
             ItemId = secondItemId,
             Qty = 300,
             ToLocationId = locationId,
@@ -292,10 +450,7 @@ public sealed class SetOrderStatusPostgresRegressionTests
         // The API and seed run inside the same rollback-only transaction. A second
         // connection cannot observe their uncommitted changes. Inspect the existing
         // transaction in this test helper rather than exposing a raw-SQL runtime API.
-        var store = Assert.IsType<PostgresDataStore>(scopedStore);
-        var transactionField = typeof(PostgresDataStore).GetField("_transaction", BindingFlags.Instance | BindingFlags.NonPublic);
-        Assert.NotNull(transactionField);
-        var transaction = Assert.IsType<NpgsqlTransaction>(transactionField.GetValue(store));
+        var transaction = GetFixtureTransaction(scopedStore);
         var connection = Assert.IsType<NpgsqlConnection>(transaction.Connection);
         var componentIds = pallet.Lines.Select(line => line.Id).ToArray();
         Assert.True(pallet.Id > 0);
@@ -317,6 +472,14 @@ SELECT
         Assert.Equal(expectedPresent ? 1L : 0L, reader.GetInt64(0));
         Assert.Equal(expectedPresent ? (long)componentIds.Length : 0L, reader.GetInt64(1));
         Assert.Equal(0L, reader.GetInt64(2));
+    }
+
+    private static NpgsqlTransaction GetFixtureTransaction(IDataStore scopedStore)
+    {
+        var store = Assert.IsType<PostgresDataStore>(scopedStore);
+        var transactionField = typeof(PostgresDataStore).GetField("_transaction", BindingFlags.Instance | BindingFlags.NonPublic);
+        Assert.NotNull(transactionField);
+        return Assert.IsType<NpgsqlTransaction>(transactionField.GetValue(store));
     }
 
     private static void EnsureAtLeastOneLocation(IDataStore store)
