@@ -386,6 +386,15 @@ public sealed class ProductionPalletSafeOnlyPlanTests
             Assert.Equal(HttpStatusCode.Unauthorized, docPlan.StatusCode);
             Assert.Equal(5, resolver.Calls);
         }
+        else
+        {
+            // Legacy machine routes reach existing domain validation for invalid IDs.
+            using var adopt = await host.Client.PostAsync("/api/orders/999/production-pallets/adopt-from-internal/30", null);
+            using var docPlan = await host.Client.PostAsync("/api/docs/999/production-pallets/plan", null);
+            Assert.Equal(HttpStatusCode.BadRequest, adopt.StatusCode);
+            Assert.Equal(HttpStatusCode.BadRequest, docPlan.StatusCode);
+            Assert.Equal(0, resolver.Calls);
+        }
     }
 
     private sealed class CountingPlanningSessionResolver(PcWebIdentity? identity) : IPcWebSessionResolver

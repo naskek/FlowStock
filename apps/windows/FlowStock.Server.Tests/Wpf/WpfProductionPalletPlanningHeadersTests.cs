@@ -16,15 +16,15 @@ public sealed class WpfProductionPalletPlanningHeadersTests
         var server = new ServerSettings { BaseUrl = "http://127.0.0.1:7154", WpfAdminApiKey = "test-pallet-machine-key-at-least-32-chars" };
         settings.Save(new BackupSettings { Server = server });
         var expectedKey = WpfTrustedRequestHeaders.ReadAdminApiKey(server);
-        var requests = new List<(string Path, bool HasCredential, bool HasActor)>();
+        var requests = new List<(string Path, bool HasCredential, bool MatchesCredential, bool HasActor)>();
         try
         {
             var service = new WpfProductionPalletApiService(settings, new FileLogger(Path.Combine(dir, "test.log")), () => new CapturingHandler(request =>
             {
                 // Never include the actual configured credential in test output.
-                var hasCredential = request.Headers.TryGetValues(WpfTrustedRequestHeaders.AdminKeyHeader, out var values)
-                    && string.Equals(expectedKey, values.Single(), StringComparison.Ordinal);
-                requests.Add((request.RequestUri!.AbsolutePath, hasCredential, request.Headers.Contains(WpfTrustedRequestHeaders.AuditActorHeader)));
+                var hasCredential = request.Headers.TryGetValues(WpfTrustedRequestHeaders.AdminKeyHeader, out var values);
+                var matchesCredential = hasCredential && string.Equals(expectedKey, values!.Single(), StringComparison.Ordinal);
+                requests.Add((request.RequestUri!.AbsolutePath, hasCredential, matchesCredential, request.Headers.Contains(WpfTrustedRequestHeaders.AuditActorHeader)));
             }));
             await service.TryPlanOrderAsync(10);
             await service.TryGetPrePlanCoveragePreviewAsync(10);
@@ -36,7 +36,7 @@ public sealed class WpfProductionPalletPlanningHeadersTests
             await service.TryFillPalletAsync(10, 10, "HU-TEST", "device");
 
             Assert.Equal(8, requests.Count);
-            Assert.All(requests.Take(5), request => { Assert.True(request.HasCredential); Assert.True(request.HasActor); });
+            Assert.All(requests.Take(5), request => { Assert.True(request.HasCredential); Assert.True(request.MatchesCredential); Assert.True(request.HasActor); });
             Assert.All(requests.Skip(5), request => { Assert.False(request.HasCredential); Assert.False(request.HasActor); });
             Assert.Equal(new[]
             {

@@ -922,6 +922,8 @@ internal sealed class ProductionPalletTsdHttpHost : IAsyncDisposable
         });
         builder.WebHost.UseUrls("http://127.0.0.1:0");
         builder.Services.AddSingleton<IDataStore>(harness.Store);
+        builder.Services.AddSingleton(new WpfMachineAuthorization(CloseDocumentHttpHost.WpfAdminApiKey));
+        builder.Services.AddSingleton<IPcWebSessionResolver>(new TestPcWebSessionResolver(null));
         if (harness.Store is IHuOperatorFactsStore factsStore)
         {
             builder.Services.AddSingleton(factsStore);
