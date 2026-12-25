@@ -123,6 +123,7 @@
       return {
         order: freshOrder,
         lines: lines,
+        canonical: !!results[0] && Number(results[0].id) === Number(order.id) && Array.isArray(results[1]),
       };
     });
   }
@@ -139,31 +140,31 @@
     applyOrderModalContentUpdates(modal, getOrderModalContentUpdates(order, lines, expandedOrderLineIds));
     bindOrderLineExpansion(modal, order, lines, expandedOrderLineIds);
     renderPartialOutboundPermission(modal, order);
+    renderPalletPlanControls(modal, order);
   }
 
   function createOrderModalRefreshHandler(modal, order) {
-    var refreshInFlight = false;
+    var refreshInFlight = null;
 
-    return function refreshOrderModalContent() {
+    return function refreshOrderModalContent(force) {
       if (!modal || !modal.isConnected) {
-        clearOpenOrderModalController();
+        if (openOrderModalController && openOrderModalController.modal === modal) clearOpenOrderModalController();
         return Promise.resolve();
       }
       if (refreshInFlight) {
-        return Promise.resolve();
+        return force ? refreshInFlight.then(function () { return refreshOrderModalContent(true); }) : Promise.resolve();
       }
       var controller = openOrderModalController;
-      if (controller && controller.permissionBusy) return Promise.resolve();
+      if (!controller || controller.modal !== modal || controller.permissionBusy || controller.palletActive) return Promise.resolve();
       var generation = controller ? controller.permissionGeneration : 0;
 
-      refreshInFlight = true;
-      return loadOrderModalData(order)
+      refreshInFlight = loadOrderModalData(order)
         .then(function (payload) {
           if (!modal.isConnected) {
-            clearOpenOrderModalController();
+            if (openOrderModalController === controller) clearOpenOrderModalController();
             return;
           }
-          if (controller && generation !== controller.permissionGeneration) return;
+          if (controller !== openOrderModalController || generation !== controller.permissionGeneration) return;
 
           var freshOrder = payload && payload.order ? payload.order : order;
           if (freshOrder && freshOrder !== order) {
@@ -174,6 +175,7 @@
           if (controller) {
             controller.permissionLoaded = true;
             controller.permissionMessage = "";
+            controller.palletLoaded = payload.canonical === true;
           }
 
           populateOrderModalContent(modal, order, payload.lines);
@@ -182,6 +184,7 @@
           if (!modal || modal.isConnected === false) {
             return;
           }
+          if (controller !== openOrderModalController || generation !== controller.permissionGeneration) return;
           var wrap = modal.querySelector("#orderLinesWrap");
           if (wrap) {
             wrap.textContent = "Ошибка загрузки строк.";
@@ -191,10 +194,15 @@
             if (!controller.permissionMessage) controller.permissionMessage = "Не удалось загрузить разрешение. Обновите заказ.";
             renderPartialOutboundPermission(modal, order);
           }
+          if (controller === openOrderModalController && generation === controller.permissionGeneration) {
+            controller.palletLoaded = false;
+            renderPalletPlanControls(modal, order);
+          }
         })
         .finally(function () {
-          refreshInFlight = false;
+          refreshInFlight = null;
         });
+      return refreshInFlight;
     };
   }
 
@@ -507,7 +515,7 @@
     var checkbox = wrap.querySelector("#partialOutboundPermission");
     if (!checkbox) return;
     checkbox.checked = state.checked;
-    checkbox.disabled = !state.active || !controller || !controller.permissionLoaded || controller.permissionBusy;
+    checkbox.disabled = !state.active || !controller || !controller.permissionLoaded || controller.permissionBusy || controller.palletActive;
     var statusEl = wrap.querySelector("#partialOutboundPermissionStatus");
     statusEl.textContent = controller && controller.permissionMessage ||
       (!controller || !controller.permissionLoaded ? "Загрузка разрешения…" :
@@ -520,7 +528,7 @@
   function changePartialOutboundPermission(modal, order, requestedValue) {
     var controller = openOrderModalController;
     var state = permissionState(order);
-    if (!controller || controller.modal !== modal || controller.permissionBusy ||
+    if (!controller || controller.modal !== modal || controller.permissionBusy || controller.palletActive ||
         !controller.permissionLoaded || !state.visible || !state.active) return Promise.resolve();
     if (requestedValue && !window.confirm("Разрешить отгрузку готовых паллет до полной готовности заказа?")) {
       renderPartialOutboundPermission(modal, order);
@@ -530,6 +538,7 @@
     controller.permissionGeneration += 1;
     controller.permissionMessage = "Сохранение…";
     renderPartialOutboundPermission(modal, order);
+    renderPalletPlanControls(modal, order);
     return fetchJson("/api/orders/" + encodeURIComponent(order.id) + "/partial-outbound-permission", {
       method: "PUT",
       headers: { "Content-Type": "application/json" },
@@ -559,7 +568,10 @@
       }
     }).finally(function () {
       controller.permissionBusy = false;
-      if (modal.isConnected) renderPartialOutboundPermission(modal, order);
+      if (modal.isConnected) {
+        renderPartialOutboundPermission(modal, order);
+        renderPalletPlanControls(modal, order);
+      }
     });
   }
 
@@ -574,6 +586,314 @@
       "/api/orders/requests/" + encodeURIComponent(requestId) + "/" + normalizedAction,
       { method: "POST" }
     );
+  }
+
+  // ManagePalletPlan is issued only by the protected planning API (security #267).
+  // No fallback to a role, another capability, or a legacy anonymous route.
+  function palletPlanState(order) {
+    var status = String(order && order.order_status || "").toUpperCase();
+    var type = String(order && order.order_type || "").toUpperCase();
+    var visible = !!(order && !order.is_pending_confirmation && validPlanId(order.id) &&
+      (type === "CUSTOMER" || type === "INTERNAL") && deps.hasCapability && deps.hasCapability("ManagePalletPlan"));
+    var active = ["DRAFT", "ACCEPTED", "IN_PROGRESS"].indexOf(status) >= 0;
+    return { visible: visible, plan: visible && active, remove: visible && (active || (type === "INTERNAL" && status === "SHIPPED")) };
+  }
+
+  function validPlanId(value) {
+    return Number.isSafeInteger(Number(value)) && Number(value) > 0;
+  }
+
+  function currentPalletController(controller) {
+    return controller === openOrderModalController && controller.modal.isConnected && palletPlanState(controller.order).visible;
+  }
+
+  function canContinuePalletAction(controller, stage) {
+    if (controller !== openOrderModalController || !controller.modal.isConnected || !controller.palletActive || controller.palletStage !== stage) return false;
+    if (!palletPlanState(controller.order).visible) {
+      finishPalletAction(controller, "", false);
+      return false;
+    }
+    return true;
+  }
+
+  function renderPalletPlanControls(modal, order) {
+    var wrap = modal.querySelector("#orderPalletPlanActions");
+    if (!wrap) return;
+    var state = palletPlanState(order);
+    var controller = openOrderModalController;
+    if (!state.visible || !controller || controller.modal !== modal) {
+      wrap.innerHTML = "";
+      var preview = modal.querySelector("#orderPalletPlanPreview");
+      if (preview) preview.innerHTML = "";
+      var status = modal.querySelector("#orderPalletPlanStatus");
+      if (status) status.textContent = "";
+      return;
+    }
+    var blocked = !controller.palletLoaded || controller.palletActive || controller.permissionBusy;
+    wrap.innerHTML = '<button type="button" class="btn btn-outline" id="orderPalletPlanBtn"' +
+      (blocked || !state.plan ? " disabled" : "") + '>План паллет (производство)</button>' +
+      '<button type="button" class="btn btn-outline" id="orderPalletRemoveBtn"' +
+      (blocked || !state.remove ? " disabled" : "") + '>Удалить план паллет</button>';
+    wrap.querySelector("#orderPalletPlanBtn").addEventListener("click", function () { beginPalletAction(controller, "plan"); });
+    wrap.querySelector("#orderPalletRemoveBtn").addEventListener("click", function () { beginPalletAction(controller, "remove"); });
+  }
+
+  function palletStatus(controller, message) {
+    var el = controller.modal.querySelector("#orderPalletPlanStatus");
+    if (el) el.textContent = message || "";
+  }
+
+  function palletArea(controller) {
+    return controller.modal.querySelector("#orderPalletPlanPreview");
+  }
+
+  function finishPalletAction(controller, message, reload) {
+    controller.palletActive = false;
+    controller.palletSubmitting = false;
+    controller.palletStage = "idle";
+    if (openOrderModalController !== controller || !controller.modal.isConnected) return;
+    palletArea(controller).innerHTML = "";
+    palletStatus(controller, message);
+    if (reload) controller.palletLoaded = false;
+    renderPalletPlanControls(controller.modal, controller.order);
+    renderPartialOutboundPermission(controller.modal, controller.order);
+    if (reload) {
+      return controller.refresh(true).then(function () {
+        if (!currentPalletController(controller)) return;
+        if (!controller.palletLoaded) {
+          palletStatus(controller, message + "\nНе удалось обновить заказ. Проверьте состояние после обновления.");
+        } else if (typeof controller.onPlanChanged === "function") {
+          // List refresh is best-effort and must not overwrite a successful mutation result.
+          return Promise.resolve().then(controller.onPlanChanged).catch(function () {
+            if (currentPalletController(controller)) palletStatus(controller, message + "\nНе удалось обновить список заказов.");
+          });
+        }
+      });
+    }
+  }
+
+  function palletRequest(controller, path, body) {
+    var url = "/api/orders/" + encodeURIComponent(controller.order.id) + "/production-pallets/" + path;
+    // Historic production plans have exceeded the default 8s browser timeout.
+    return body ? fetchJson(url, { method: "POST", timeoutMs: 120000, headers: { "Content-Type": "application/json" }, body: JSON.stringify(body) }) :
+      fetchJson(url, { timeoutMs: 30000 });
+  }
+
+  function rejectPalletAction(controller, error, mutation) {
+    if (openOrderModalController !== controller || !controller.modal.isConnected) return;
+    var status = error && error.status;
+    if (status === 401) {
+      if (deps.onSessionInvalid) deps.onSessionInvalid();
+      controller.close();
+      return;
+    }
+    if (status === 403) {
+      finishPalletAction(controller, "Недостаточно прав для управления планом паллет.", false);
+      controller.palletLoaded = false;
+      renderPalletPlanControls(controller.modal, controller.order);
+      if (deps.refreshSession) return Promise.resolve(deps.refreshSession()).then(function () { if (controller === openOrderModalController) return controller.refresh(true); }, controller.close);
+      return;
+    }
+    var message = error && error.message || "Неизвестная ошибка";
+    return finishPalletAction(controller, "Ошибка: " + message + (mutation ? "\nРезультат операции проверьте после обновления заказа; автоматически запрос не повторяется." : ""), !!mutation);
+  }
+
+  function palletChoiceTable(rows, type) {
+    if (!rows.length) return "";
+    return '<div class="pc-order-line-detail-table-wrap"><table class="pc-table"><thead><tr>' +
+      '<th>Выбор</th><th>HU</th><th>Товар</th><th>Кол-во</th><th>Источник</th><th>Статус</th><th>Примечание</th></tr></thead><tbody>' +
+      rows.map(function (row, index) {
+        var selectable = palletRowSelectable(row, type);
+        var selected = selectable && (type === "remove" ? row.is_selected_by_default === true : row.selected_by_default === true);
+        var note = row.disabled_reason || row.return_plan_warning || "";
+        return '<tr><td><input type="checkbox" aria-label="Выбрать ' + escapeHtml(row.hu_code || "HU") + '" id="palletChoice-' + type + '-' + index + '"' +
+          (selectable ? "" : " disabled") + (selected ? " checked" : "") + '></td><td>' + escapeHtml(row.hu_code || "—") +
+          '</td><td>' + escapeHtml(row.item_name || "—") + '</td><td>' + escapeHtml(formatQuantity(type === "warehouse" ? row.qty : row.planned_qty)) +
+          '</td><td>' + escapeHtml(row.source_order_ref || row.source_ref || row.prd_doc_ref || "—") + '</td><td>' +
+          escapeHtml(translatePalletStatus(row.status)) + '</td><td>' + escapeHtml(note) + '</td></tr>';
+      }).join("") + '</tbody></table></div>';
+  }
+
+  function palletRowSelectable(row, type) {
+    if (!row || String(row.disabled_reason || "").trim()) return false;
+    if (type === "remove") return row.is_selectable === true && validPlanId(row.pallet_id);
+    if (type === "internal") return validPlanId(row.production_pallet_id);
+    return !!String(row.hu_code || "").trim() && validPlanId(row.item_id) && validPlanId(row.target_order_line_id);
+  }
+
+  function selectedPalletRows(area, rows, type) {
+    return rows.filter(function (row, index) {
+      var box = area.querySelector("#palletChoice-" + type + "-" + index);
+      return palletRowSelectable(row, type) && !!box && box.checked && !box.disabled;
+    });
+  }
+
+  function palletButton(id, label, primary) {
+    return '<button type="button" class="btn ' + (primary ? 'primary-btn' : 'btn-outline') + '" id="' + id + '">' + label + '</button>';
+  }
+
+  function bindPalletCancel(controller, area) {
+    area.querySelector("#palletActionCancel").addEventListener("click", function () {
+      if (!controller.palletSubmitting) finishPalletAction(controller, "", false);
+    });
+  }
+
+  function beginPalletAction(controller, action) {
+    var state = palletPlanState(controller.order);
+    if (!currentPalletController(controller) || !controller.palletLoaded || controller.permissionBusy || controller.palletActive || !state[action]) return;
+    controller.palletActive = true;
+    controller.palletStage = action === "remove" ? "remove-loading" : "capacity";
+    controller.permissionGeneration += 1; // invalidate poll responses started before this interaction
+    renderPalletPlanControls(controller.modal, controller.order);
+    renderPartialOutboundPermission(controller.modal, controller.order);
+    if (action === "remove") return loadPalletRemoveOptions(controller);
+    var lines = controller.lines.filter(function (line) { return validPlanId(line.id) && !String(line.production_pallet_group || "").trim(); });
+    var area = palletArea(controller);
+    palletStatus(controller, "");
+    area.innerHTML = '<h3>План паллет (производство)</h3>' + (lines.length ?
+      '<details><summary>Нестандартная палетизация (необязательно)</summary><div class="pc-status">Пустое поле — лимит из каталога. Значение применяется только к новым паллетам этой строки.</div>' +
+      lines.map(function (line) { return '<label class="pc-pallet-capacity-row"><span>' + escapeHtml(line.item_name) + '</span><input class="form-input" id="palletCapacity-' + Number(line.id) + '" inputmode="decimal" placeholder="Максимум на палету"></label>'; }).join("") + '</details>' : "") +
+      '<div class="pc-pallet-plan-buttons">' + palletButton("palletCapacityContinue", "Продолжить", true) + palletButton("palletActionCancel", "Отмена") + '</div>';
+    bindPalletCancel(controller, area);
+    area.querySelector("#palletCapacityContinue").addEventListener("click", function () {
+      if (!canContinuePalletAction(controller, "capacity") || !palletPlanState(controller.order).plan) return;
+      var capacity = [];
+      for (var i = 0; i < lines.length; i++) {
+        var raw = String(area.querySelector("#palletCapacity-" + Number(lines[i].id)).value || "").trim();
+        if (!raw) continue;
+        var qty = Number(raw.replace(",", "."));
+        if (!/^\d+(?:[.,]\d+)?$/.test(raw) || !isFinite(qty) || qty <= 0) {
+          palletStatus(controller, "Введите положительный максимум на палету для «" + lines[i].item_name + "»."); return;
+        }
+        capacity.push({ order_line_id: Number(lines[i].id), max_qty_per_hu_override: qty });
+      }
+      area.innerHTML = "";
+      if (String(controller.order.order_type).toUpperCase() === "INTERNAL") return submitPalletAction(controller, "plan", { mode: "full", capacity_overrides: capacity });
+      controller.palletStage = "coverage-loading";
+      return loadPalletCoverage(controller, capacity);
+    });
+  }
+
+  function loadPalletCoverage(controller, capacity) {
+    palletStatus(controller, "Проверяем складские HU и внутренний выпуск…");
+    return palletRequest(controller, "pre-plan-coverage-preview").then(function (preview) {
+      if (!canContinuePalletAction(controller, "coverage-loading")) return;
+      if (!preview || preview.ok !== true || Number(preview.order_id) !== Number(controller.order.id) ||
+          typeof preview.has_warning !== "boolean" || !Array.isArray(preview.warehouse_hu_candidates) || !Array.isArray(preview.internal_planned_hu_candidates)) throw new Error("Некорректный ответ предварительной проверки.");
+      var warehouse = preview.warehouse_hu_candidates;
+      var internal = preview.internal_planned_hu_candidates;
+      if (!preview.has_warning && !warehouse.length && !internal.length) return submitPalletAction(controller, "plan", { mode: "full", capacity_overrides: capacity });
+      controller.palletStage = "coverage";
+      var area = palletArea(controller);
+      palletStatus(controller, preview.message || "Выберите доступное покрытие перед планированием.");
+      area.innerHTML = '<h3>Покрытие заказа перед планированием</h3>' +
+        (preview.has_warning && Array.isArray(preview.lines) && preview.lines.length ? '<h4>Ожидаемый внутренний выпуск</h4>' +
+          renderOrderHuRowsTable(preview.lines, [
+            { label: "Товар", value: function (row) { return row.item_name; } },
+            { label: "Заказ", value: function (row) { return row.internal_order_ref; } },
+            { label: "Ожидается", value: function (row) { return formatQuantity(row.expected_qty); } },
+          ]) : "") +
+        (warehouse.length ? '<h4>Свободные складские HU</h4>' + palletChoiceTable(warehouse, "warehouse") : "") +
+        (internal.length ? '<h4>Плановые HU из внутренних заказов</h4>' + palletChoiceTable(internal, "internal") : "") +
+        '<div class="pc-pallet-plan-buttons">' + (warehouse.length || internal.length ? palletButton("palletApplySelected", "Применить выбранное и сформировать план", true) : "") +
+        palletButton("palletPlanFull", "Сформировать план без выбранного покрытия", !warehouse.length && !internal.length) +
+        (preview.has_warning ? palletButton("palletPlanSafe", "Только позиции без предупреждения") : "") + palletButton("palletActionCancel", "Отмена") + '</div>';
+      bindPalletCancel(controller, area);
+      var safeButton = area.querySelector("#palletPlanSafe");
+      if (safeButton) safeButton.disabled = !(Number(preview.safe_line_count) > 0);
+      function bind(id, mode) {
+        var button = area.querySelector("#" + id);
+        if (!button) return;
+        button.addEventListener("click", function () {
+          if (button.disabled || !canContinuePalletAction(controller, "coverage")) return;
+          var body = { mode: mode, capacity_overrides: capacity };
+          if (mode === "apply_selected_coverage_then_plan") {
+            body.selected_warehouse_hus = selectedPalletRows(area, warehouse, "warehouse").map(function (row) { return { hu_code: row.hu_code, item_id: Number(row.item_id), target_order_line_id: Number(row.target_order_line_id) }; });
+            body.selected_internal_production_pallet_ids = selectedPalletRows(area, internal, "internal").map(function (row) { return Number(row.production_pallet_id); }).filter(function (id, index, ids) { return ids.indexOf(id) === index; });
+            body.plan_remainder = true;
+          }
+          submitPalletAction(controller, "plan", body);
+        });
+      }
+      bind("palletApplySelected", "apply_selected_coverage_then_plan");
+      bind("palletPlanFull", "full");
+      bind("palletPlanSafe", "skip_internal_supply");
+    }, function (error) {
+      if (!canContinuePalletAction(controller, "coverage-loading")) return;
+      if (error && (error.status === 401 || error.status === 403 || error.status === 404)) return rejectPalletAction(controller, error, false);
+      // Same neutral confirmation as WPF when preview cannot be read. Never submit automatically.
+      controller.palletStage = "coverage-unavailable";
+      var area = palletArea(controller);
+      palletStatus(controller, "Не удалось проверить складские HU и ожидаемый INTERNAL-выпуск. Сформировать план без предварительной проверки?");
+      area.innerHTML = '<div class="pc-pallet-plan-buttons">' + palletButton("palletPlanWithoutPreview", "Сформировать без проверки", true) + palletButton("palletActionCancel", "Отмена") + '</div>';
+      bindPalletCancel(controller, area);
+      area.querySelector("#palletPlanWithoutPreview").addEventListener("click", function () {
+        if (canContinuePalletAction(controller, "coverage-unavailable")) submitPalletAction(controller, "plan", { mode: "full", capacity_overrides: capacity });
+      });
+    }).catch(function (error) { rejectPalletAction(controller, error, false); });
+  }
+
+  function loadPalletRemoveOptions(controller) {
+    palletStatus(controller, "Загрузка паллет для удаления…");
+    return palletRequest(controller, "cancel-plan-options").then(function (result) {
+      if (!canContinuePalletAction(controller, "remove-loading")) return;
+      if (!result || Number(result.order_id) !== Number(controller.order.id) || !Array.isArray(result.rows)) throw new Error("Некорректный ответ плана.");
+      var rows = result.rows;
+      if (!rows.length) return finishPalletAction(controller, "План паллет не найден.", false);
+      controller.palletStage = "remove";
+      var area = palletArea(controller);
+      var available = rows.filter(function (row) { return palletRowSelectable(row, "remove"); }).length;
+      area.innerHTML = '<h3>Удалить выбранные паллеты из плана</h3>' + palletChoiceTable(rows, "remove") +
+        '<div class="pc-pallet-plan-buttons">' + palletButton("palletRemoveSelectAll", "Выбрать доступные") + palletButton("palletRemoveClear", "Снять выбор") +
+        (available ? palletButton("palletRemoveConfirm", "Удалить выбранные", true) : "") + palletButton("palletActionCancel", "Отмена") + '</div>';
+      bindPalletCancel(controller, area);
+      function updateSummary() {
+        palletStatus(controller, "Выбрано: " + selectedPalletRows(area, rows, "remove").length + ". Доступно: " + available + ". Защищено: " + (rows.length - available) + ".");
+      }
+      function setAll(value) {
+        rows.forEach(function (row, index) { if (palletRowSelectable(row, "remove")) area.querySelector("#palletChoice-remove-" + index).checked = value; });
+        updateSummary();
+      }
+      rows.forEach(function (row, index) { area.querySelector("#palletChoice-remove-" + index).addEventListener("change", updateSummary); });
+      updateSummary();
+      area.querySelector("#palletRemoveSelectAll").addEventListener("click", function () { setAll(true); });
+      area.querySelector("#palletRemoveClear").addEventListener("click", function () { setAll(false); });
+      var confirm = area.querySelector("#palletRemoveConfirm");
+      if (!confirm) return;
+      confirm.addEventListener("click", function () {
+        if (!canContinuePalletAction(controller, "remove") || controller.palletSubmitting) return;
+        var selected = selectedPalletRows(area, rows, "remove");
+        if (!selected.length) { palletStatus(controller, "Выберите хотя бы одну доступную паллету."); return; }
+        var returns = selected.filter(function (row) { return !!String(row.return_plan_warning || "").trim(); });
+        if (returns.length && !window.confirm("Перенесённые паллеты будут возвращены в исходные INTERNAL-заказы:\n" + returns.map(function (row) { return row.hu_code + ": " + row.return_plan_warning; }).join("\n") + "\nПродолжить?")) return;
+        submitPalletAction(controller, "remove", { pallet_ids: selected.map(function (row) { return Number(row.pallet_id); }) });
+      });
+    }).catch(function (error) { rejectPalletAction(controller, error, false); });
+  }
+
+  function submitPalletAction(controller, action, body) {
+    if (!currentPalletController(controller) || !controller.palletActive || controller.palletSubmitting || !palletPlanState(controller.order)[action]) return;
+    controller.palletSubmitting = true;
+    controller.palletStage = "submitting";
+    palletArea(controller).innerHTML = "";
+    palletStatus(controller, action === "plan" ? "Формируем план…" : "Удаляем выбранные паллеты…");
+    return palletRequest(controller, action === "plan" ? "plan" : "cancel-plan", body).then(function (result) {
+      var message;
+      if (action === "plan") {
+        if (!result || Number(result.order_id) !== Number(controller.order.id) || result.mode !== body.mode || typeof result.production_required !== "boolean") throw new Error("Сервер не подтвердил режим планирования.");
+        message = result.message || "План обработан.";
+        if (result.production_required) message += "\nНовых паллет: " + formatQuantity(result.newly_planned_pallet_count) + "; всего в плане: " + formatQuantity(result.planned_pallet_count) + "; осталось наполнить: " + formatQuantity(result.remaining_qty);
+        if (result.adopted_pallet_count > 0) message += "\nПеренесено из INTERNAL: " + result.adopted_pallet_count + " HU, " + formatQuantity(result.adopted_qty);
+        if (Array.isArray(result.reprint_required_hus) && result.reprint_required_hus.length) message += "\nТребуют перепечатки в WPF: " + result.reprint_required_hus.map(function (row) { return row.hu_code; }).join(", ");
+        if (result.bound_warehouse_hu_count > 0) message += "\nПривязано складских HU: " + result.bound_warehouse_hu_count + ", количество " + formatQuantity(result.bound_warehouse_qty);
+        if (Array.isArray(result.skipped_lines) && result.skipped_lines.length) message += "\nПропущенные позиции: " + result.skipped_lines.map(function (line) { return line.item_name; }).join(", ");
+      } else {
+        if (!result || result.success !== true || !Array.isArray(result.removed_pallet_ids) || !Array.isArray(result.skipped_pallet_ids)) throw new Error("Сервер не подтвердил удаление выбранных паллет.");
+        message = (result.message || "План обработан.") + "\nУбрано паллет: " + result.removed_pallet_count + "; строк: " + result.removed_line_count;
+        if (result.skipped_pallet_ids.length) message += "\nПропущены pallet_id: " + result.skipped_pallet_ids.join(", ");
+      }
+      return finishPalletAction(controller, message, true);
+    }).catch(function (error) { rejectPalletAction(controller, error, true); });
   }
 
   function renderExcelPreview(preview) {
@@ -679,12 +999,14 @@
           '        <span id="partialOutboundPermissionSummary" class="pc-order-permission-summary" role="status"></span></summary>' +
           '      <div class="pc-order-management-body">' +
           '        <button class="btn btn-outline" type="button" id="orderExcelBtn">Сформировать Excel ЧЗ</button>' +
+          '        <div id="orderPalletPlanActions" class="pc-pallet-plan-actions"></div>' +
           '        <div id="partialOutboundPermissionWrap" class="pc-order-permission-panel"></div>' +
           '      </div>' +
           '    </details>'
         : '') +
       '  </div>' +
       (!isPending ? '<div id="orderExcelStatus" class="pc-status pc-order-excel-status" role="status"></div><div id="orderExcelPreview" class="pc-order-excel-preview"></div>' : '') +
+      (!isPending ? '<div id="orderPalletPlanStatus" class="pc-status pc-pallet-plan-status" role="status"></div><section id="orderPalletPlanPreview" class="pc-pallet-plan-preview"></section>' : '') +
       '  <div id="orderLinesWrap" class="pc-status" style="margin-top:12px;">Загрузка строк...</div>' +
       (canManage
         ? '  <div class="pc-modal-footer">' +
@@ -782,12 +1104,18 @@
       permissionBusy: false,
       permissionGeneration: 0,
       permissionMessage: "",
+      palletLoaded: false,
+      palletActive: false,
+      palletSubmitting: false,
+      palletStage: "idle",
+      onPlanChanged: onSubmitted,
       refresh: refreshOrderModalContent,
       close: close,
     };
 
     bindExcelExport(modal, order);
     renderPartialOutboundPermission(modal, order);
+    renderPalletPlanControls(modal, order);
     refreshOrderModalContent();
   }
 
@@ -806,6 +1134,7 @@
     canManagePendingOrder: canManagePendingOrder,
     submitPendingOrderAction: submitPendingOrderAction,
     permissionState: permissionState,
+    palletPlanState: palletPlanState,
     __setOpenOrderModalControllerForTest: setOpenOrderModalControllerForTest,
   };
 })();
