@@ -15,11 +15,18 @@ public sealed class WpfProductionPalletApiService
 
     private readonly SettingsService _settings;
     private readonly FileLogger _logger;
+    private readonly Func<HttpMessageHandler>? _handlerFactory;
 
     public WpfProductionPalletApiService(SettingsService settings, FileLogger logger)
+        : this(settings, logger, null)
+    {
+    }
+
+    internal WpfProductionPalletApiService(SettingsService settings, FileLogger logger, Func<HttpMessageHandler>? handlerFactory)
     {
         _settings = settings;
         _logger = logger;
+        _handlerFactory = handlerFactory;
     }
 
     public Task<WpfProductionPalletPlanApiResult> TryPlanOrderAsync(
@@ -55,7 +62,7 @@ public sealed class WpfProductionPalletApiService
             // явные разовые capacity overrides, каждый привязанный к конкретной строке заказа.
             object body = BuildPlanBody(planMode, selectedCoverage, capacityOverrides);
             using var handler = CreateHandler(configuration);
-            using var client = CreateClient(handler, configuration);
+            using var client = CreatePlanningClient(handler, configuration);
             using var response = await client.PostAsJsonAsync($"/api/orders/{orderId}/production-pallets/plan", body, cancellationToken)
                 .ConfigureAwait(false);
             if (!response.IsSuccessStatusCode)
@@ -322,7 +329,7 @@ public sealed class WpfProductionPalletApiService
             }
 
             using var handler = CreateHandler(configuration);
-            using var client = CreateClient(handler, configuration);
+            using var client = CreatePlanningClient(handler, configuration);
             using var response = await client.GetAsync($"/api/orders/{orderId}/production-pallets/pre-plan-coverage-preview", cancellationToken)
                 .ConfigureAwait(false);
             if (response.StatusCode == System.Net.HttpStatusCode.NotFound)
@@ -476,7 +483,7 @@ public sealed class WpfProductionPalletApiService
             }
 
             using var handler = CreateHandler(configuration);
-            using var client = CreateClient(handler, configuration);
+            using var client = CreatePlanningClient(handler, configuration);
             using var response = await client.GetAsync($"/api/orders/{orderId}/production-pallets/cancel-plan-options", cancellationToken)
                 .ConfigureAwait(false);
             if (!response.IsSuccessStatusCode)
@@ -542,7 +549,7 @@ public sealed class WpfProductionPalletApiService
             }
 
             using var handler = CreateHandler(configuration);
-            using var client = CreateClient(handler, configuration);
+            using var client = CreatePlanningClient(handler, configuration);
             _logger.Info($"Production pallet selected cancel for order_id={orderId}, pallet_ids={string.Join(",", palletIds)}");
             object body = new { pallet_ids = palletIds };
             using var response = await client.PostAsJsonAsync($"/api/orders/{orderId}/production-pallets/cancel-plan", body, cancellationToken)
@@ -590,7 +597,7 @@ public sealed class WpfProductionPalletApiService
             }
 
             using var handler = CreateHandler(configuration);
-            using var client = CreateClient(handler, configuration);
+            using var client = CreatePlanningClient(handler, configuration);
             using var response = await client.PostAsJsonAsync(
                     $"/api/orders/{targetCustomerOrderId}/production-pallets/adopt-from-internal/{sourceInternalOrderId}",
                     new { },
@@ -1193,7 +1200,8 @@ public sealed class WpfProductionPalletApiService
         configuration = new WpfProductionPalletApiConfiguration(
             NormalizeBaseUrl(baseUrl),
             timeoutSeconds,
-            ReadEnvBool("FLOWSTOCK_SERVER_ALLOW_INVALID_TLS") ?? settings.AllowInvalidTls);
+            ReadEnvBool("FLOWSTOCK_SERVER_ALLOW_INVALID_TLS") ?? settings.AllowInvalidTls,
+            WpfTrustedRequestHeaders.ReadAdminApiKey(settings));
         return !string.IsNullOrWhiteSpace(configuration.BaseUrl);
     }
 
@@ -1206,8 +1214,19 @@ public sealed class WpfProductionPalletApiService
         };
     }
 
-    private static HttpMessageHandler CreateHandler(WpfProductionPalletApiConfiguration configuration)
+    private static HttpClient CreatePlanningClient(HttpMessageHandler handler, WpfProductionPalletApiConfiguration configuration)
     {
+        var client = CreateClient(handler, configuration);
+        WpfTrustedRequestHeaders.Add(client, configuration.WpfAdminApiKey);
+        return client;
+    }
+
+    private HttpMessageHandler CreateHandler(WpfProductionPalletApiConfiguration configuration)
+    {
+        if (_handlerFactory != null)
+        {
+            return _handlerFactory();
+        }
         var handler = new HttpClientHandler();
         if (configuration.AllowInvalidTls)
         {
@@ -1388,7 +1407,7 @@ public sealed class WpfProductionPalletApiService
         return int.TryParse(env, NumberStyles.Integer, CultureInfo.InvariantCulture, out var value) ? value : null;
     }
 
-    private sealed record WpfProductionPalletApiConfiguration(string? BaseUrl, int TimeoutSeconds, bool AllowInvalidTls);
+    private sealed record WpfProductionPalletApiConfiguration(string? BaseUrl, int TimeoutSeconds, bool AllowInvalidTls, string? WpfAdminApiKey);
 
     private sealed class CancelPlanResponse
     {

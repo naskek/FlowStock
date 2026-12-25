@@ -1,4 +1,7 @@
 using System.Net;
+using System.Net.Http.Json;
+using Microsoft.AspNetCore.Http;
+using FlowStock.Server;
 using System.Text;
 using System.Text.Json;
 using FlowStock.Core.Models;
@@ -303,6 +306,96 @@ public sealed class ProductionPalletSafeOnlyPlanTests
 
         Assert.Equal(HttpStatusCode.BadRequest, response.StatusCode);
         Assert.Empty(GetActivePallets(harness, 30));
+    }
+
+    [Theory]
+    [InlineData(null, null, 401)]
+    [InlineData("PC", "OPERATOR", 403)]
+    [InlineData("BOTH", "OPERATOR", 403)]
+    [InlineData("TSD", "ADMIN", 403)]
+    public async Task PlanningRoutes_DenyBeforeReadingBodyOrMutatingPlan(string? platform, string? role, int status)
+    {
+        var harness = CreateTwoLineHarness();
+        var service = new ProductionPalletService(harness.Store);
+        service.PlanOrder(10, ProductionPalletPlanMode.Full);
+        service.PlanOrder(30, ProductionPalletPlanMode.Full);
+        var customerBefore = GetActivePallets(harness, 10).Select(p => (p.Id, p.HuCode, p.Status)).ToArray();
+        var internalBefore = GetActivePallets(harness, 30).Select(p => (p.Id, p.HuCode, p.Status)).ToArray();
+        var docsBefore = harness.Store.GetDocsByOrder(10).Select(d => d.Id).ToArray();
+        var resolver = new CountingPlanningSessionResolver(platform == null ? null : new PcWebIdentity(1, "device", "login", platform, role!));
+        await using var host = await CloseDocumentHttpHost.StartAsync(harness, new InMemoryApiDocStore(), pcSessionResolver: resolver);
+        host.Client.DefaultRequestHeaders.Remove(WpfMachineAuthorization.KeyHeader);
+        if (platform != null) host.Client.DefaultRequestHeaders.Add(WpfMachineAuthorization.KeyHeader, "invalid-key");
+        host.Client.DefaultRequestHeaders.Add("X-FlowStock-WPF-Audit-Actor", "administrator");
+
+        foreach (var route in new[] { "pre-plan-coverage-preview", "internal-supply-warning", "cancel-plan-options" })
+        {
+            using var response = await host.Client.GetAsync($"/api/orders/10/production-pallets/{route}");
+            Assert.Equal(status, (int)response.StatusCode);
+        }
+        using (var response = await host.Client.PostAsync("/api/orders/10/production-pallets/plan", new StringContent("{", Encoding.UTF8, "application/json")))
+            Assert.Equal(status, (int)response.StatusCode);
+        using (var response = await host.Client.PostAsJsonAsync("/api/orders/10/production-pallets/cancel-plan", new { pallet_ids = customerBefore.Select(p => p.Id), role = "ADMIN", device_id = "admin" }))
+            Assert.Equal(status, (int)response.StatusCode);
+        Assert.Equal(5, resolver.Calls);
+
+        foreach (var route in new[] { "/api/orders/10/production-pallets/adopt-from-internal/30", $"/api/docs/{docsBefore.First()}/production-pallets/plan" })
+        {
+            using var response = await host.Client.PostAsync(route, null);
+            Assert.Equal(HttpStatusCode.Unauthorized, response.StatusCode);
+        }
+        Assert.Equal(5, resolver.Calls); // Machine-only legacy routes do not query PC sessions.
+        Assert.Equal(customerBefore, GetActivePallets(harness, 10).Select(p => (p.Id, p.HuCode, p.Status)).ToArray());
+        Assert.Equal(internalBefore, GetActivePallets(harness, 30).Select(p => (p.Id, p.HuCode, p.Status)).ToArray());
+        Assert.Equal(docsBefore, harness.Store.GetDocsByOrder(10).Select(d => d.Id).ToArray());
+        Assert.Empty(harness.LedgerEntries);
+    }
+
+    [Theory]
+    [InlineData("PC", false)]
+    [InlineData("BOTH", false)]
+    [InlineData("PC", true)]
+    public async Task AuthorizedPlanning_UsesOneSessionLookupPerWebCallAndNoneForWpf(string platform, bool wpf)
+    {
+        var harness = CreateTwoLineHarness();
+        var resolver = new CountingPlanningSessionResolver(wpf ? null : new PcWebIdentity(1, "device", "login", platform, PcAccessRole.Admin));
+        await using var host = await CloseDocumentHttpHost.StartAsync(harness, new InMemoryApiDocStore(), pcSessionResolver: resolver);
+        if (!wpf) host.Client.DefaultRequestHeaders.Remove(WpfMachineAuthorization.KeyHeader);
+        using (var response = await host.Client.GetAsync("/api/orders/10/production-pallets/pre-plan-coverage-preview"))
+            Assert.Equal(HttpStatusCode.OK, response.StatusCode);
+        using (var response = await host.Client.GetAsync("/api/orders/10/production-pallets/internal-supply-warning"))
+            Assert.Equal(HttpStatusCode.OK, response.StatusCode);
+        using (var response = await host.Client.PostAsJsonAsync("/api/orders/10/production-pallets/plan", new { mode = "skip_internal_supply" }))
+            Assert.Equal(HttpStatusCode.OK, response.StatusCode);
+        var pallet = Assert.Single(GetActivePallets(harness, 10));
+        Assert.Equal(102, pallet.OrderLineId);
+        using (var response = await host.Client.GetAsync("/api/orders/10/production-pallets/cancel-plan-options"))
+            Assert.Equal(HttpStatusCode.OK, response.StatusCode);
+        using (var response = await host.Client.PostAsJsonAsync("/api/orders/10/production-pallets/cancel-plan", new { pallet_ids = new[] { pallet.Id } }))
+            Assert.Equal(HttpStatusCode.OK, response.StatusCode);
+        Assert.Empty(GetActivePallets(harness, 10));
+        Assert.Equal(wpf ? 0 : 5, resolver.Calls);
+        Assert.Empty(harness.LedgerEntries);
+        if (!wpf)
+        {
+            // Even PC ADMIN cannot use standalone maintenance routes; the canonical
+            // selected-coverage command is the browser's adoption entry point.
+            using var adopt = await host.Client.PostAsync("/api/orders/10/production-pallets/adopt-from-internal/30", null);
+            using var docPlan = await host.Client.PostAsync("/api/docs/999/production-pallets/plan", null);
+            Assert.Equal(HttpStatusCode.Unauthorized, adopt.StatusCode);
+            Assert.Equal(HttpStatusCode.Unauthorized, docPlan.StatusCode);
+            Assert.Equal(5, resolver.Calls);
+        }
+    }
+
+    private sealed class CountingPlanningSessionResolver(PcWebIdentity? identity) : IPcWebSessionResolver
+    {
+        public int Calls { get; private set; }
+        public PcWebIdentity? Resolve(HttpRequest request)
+        {
+            Calls++;
+            return identity;
+        }
     }
 
     private static IReadOnlyList<ProductionPallet> GetActivePallets(CloseDocumentHarness harness, long orderId)
