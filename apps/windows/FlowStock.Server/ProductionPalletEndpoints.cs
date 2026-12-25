@@ -11,16 +11,16 @@ public static class ProductionPalletEndpoints
 {
     public static void Map(WebApplication app)
     {
-        app.MapPost("/api/orders/{orderId:long}/production-pallets/plan", HandlePlanOrder);
-        app.MapGet("/api/orders/{orderId:long}/production-pallets/pre-plan-coverage-preview", HandlePrePlanCoveragePreview);
+        app.MapPost("/api/orders/{orderId:long}/production-pallets/plan", HandlePlanOrder).AddEndpointFilter(AuthorizeOrderPlanning);
+        app.MapGet("/api/orders/{orderId:long}/production-pallets/pre-plan-coverage-preview", HandlePrePlanCoveragePreview).AddEndpointFilter(AuthorizeOrderPlanning);
         // Compatibility alias: старый маршрут warning из 81774cf, отдаёт тот же расширенный payload.
-        app.MapGet("/api/orders/{orderId:long}/production-pallets/internal-supply-warning", HandlePrePlanCoveragePreview);
-        app.MapGet("/api/orders/{orderId:long}/production-pallets/cancel-plan-options", HandleCancelPlanOptions);
-        app.MapPost("/api/orders/{orderId:long}/production-pallets/cancel-plan", HandleCancelPlan);
-        app.MapPost("/api/orders/{targetCustomerOrderId:long}/production-pallets/adopt-from-internal/{sourceInternalOrderId:long}", HandleAdoptFromInternal);
+        app.MapGet("/api/orders/{orderId:long}/production-pallets/internal-supply-warning", HandlePrePlanCoveragePreview).AddEndpointFilter(AuthorizeOrderPlanning);
+        app.MapGet("/api/orders/{orderId:long}/production-pallets/cancel-plan-options", HandleCancelPlanOptions).AddEndpointFilter(AuthorizeOrderPlanning);
+        app.MapPost("/api/orders/{orderId:long}/production-pallets/cancel-plan", HandleCancelPlan).AddEndpointFilter(AuthorizeOrderPlanning);
+        app.MapPost("/api/orders/{targetCustomerOrderId:long}/production-pallets/adopt-from-internal/{sourceInternalOrderId:long}", HandleAdoptFromInternal).AddEndpointFilter(AuthorizeLegacyPlanning);
         app.MapGet("/api/orders/{orderId:long}/production-pallets/print-rows", HandlePrintRows);
         app.MapPost("/api/orders/{orderId:long}/production-pallets/mark-printed", HandleMarkPrinted);
-        app.MapPost("/api/docs/{docId:long}/production-pallets/plan", HandlePlan);
+        app.MapPost("/api/docs/{docId:long}/production-pallets/plan", HandlePlan).AddEndpointFilter(AuthorizeLegacyPlanning);
         app.MapGet("/api/docs/{docId:long}/production-pallets", HandleGet);
         app.MapGet("/api/tsd/production/filling-orders", HandleFillingOrders);
         app.MapGet("/api/tsd/production/orders/{orderId:long}/filling-context", HandleFillingContext);
@@ -37,6 +37,38 @@ public static class ProductionPalletEndpoints
         app.MapGet("/api/production-pallets/filling-corrections/preview", HandleFillingCorrectionPreview);
         app.MapPost("/api/production-pallets/filling-corrections/confirm", HandleFillingCorrectionConfirm);
         app.MapGet("/api/production-pallets/filling-corrections/history", HandleFillingCorrectionHistory);
+    }
+
+    // Check credentials before any planning command, including reading its JSON body.
+    // The WPF path never resolves a database-backed PC session.
+    private static ValueTask<object?> AuthorizeOrderPlanning(EndpointFilterInvocationContext context, EndpointFilterDelegate next)
+    {
+        var request = context.HttpContext.Request;
+        var services = context.HttpContext.RequestServices;
+        if (services.GetRequiredService<WpfMachineAuthorization>().IsAuthorized(request))
+        {
+            return next(context);
+        }
+
+        var identity = services.GetRequiredService<IPcWebSessionResolver>().Resolve(request);
+        if (identity == null)
+        {
+            return ValueTask.FromResult<object?>(Results.Json(new ApiResult(false, "INVALID_SESSION"), statusCode: StatusCodes.Status401Unauthorized));
+        }
+        if (!identity.CanManagePalletPlan)
+        {
+            return ValueTask.FromResult<object?>(Results.Json(new ApiResult(false, "ADMIN_REQUIRED"), statusCode: StatusCodes.Status403Forbidden));
+        }
+        return next(context);
+    }
+
+    // Legacy standalone adoption and document planning are machine-only compatibility
+    // routes, not alternate PC Web entry points to the selected-coverage workflow.
+    private static ValueTask<object?> AuthorizeLegacyPlanning(EndpointFilterInvocationContext context, EndpointFilterDelegate next)
+    {
+        return context.HttpContext.RequestServices.GetRequiredService<WpfMachineAuthorization>().IsAuthorized(context.HttpContext.Request)
+            ? next(context)
+            : ValueTask.FromResult<object?>(Results.Json(new ApiResult(false, "WPF_ADMIN_KEY_REQUIRED"), statusCode: StatusCodes.Status401Unauthorized));
     }
 
     private static IResult HandleFillingCorrectionPreview(string? hu_code, IDataStore store)

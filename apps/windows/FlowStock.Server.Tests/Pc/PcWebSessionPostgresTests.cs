@@ -1,4 +1,7 @@
 using System.Security.Cryptography;
+using System.Net;
+using System.Text;
+using FlowStock.Server.Tests.CloseDocument.Infrastructure;
 using FlowStock.Server.Tests.Tsd;
 using Microsoft.AspNetCore.Http;
 using Npgsql;
@@ -30,11 +33,24 @@ public sealed class PcWebSessionPostgresTests
             var identity = Assert.IsType<PcWebIdentity>(restartedSessions.Resolve(context.Request));
             Assert.True(identity.CanManagePendingRequests);
             Assert.True(identity.CanManagePartialOutbound);
+            Assert.True(identity.CanManagePalletPlan);
+            await using var host = await CloseDocumentHttpHost.StartAsync(new CloseDocumentHarness(), new InMemoryApiDocStore(), pcSessionResolver: restartedSessions);
+            host.Client.DefaultRequestHeaders.Remove(WpfMachineAuthorization.KeyHeader);
+            host.Client.DefaultRequestHeaders.Add("Cookie", $"{PcWebSessionStore.CookieName}={loginResult.Token}");
+            // Authorized request reaches body parsing; denied requests must not.
+            async Task<HttpStatusCode> TryPlanAsync()
+            {
+                using var response = await host.Client.PostAsync("/api/orders/999/production-pallets/plan", new StringContent("{", Encoding.UTF8, "application/json"));
+                return response.StatusCode;
+            }
+            Assert.Equal(HttpStatusCode.BadRequest, await TryPlanAsync());
 
             await SetRoleAsync(connectionString, accountId, PcAccessRole.Operator);
             identity = Assert.IsType<PcWebIdentity>(restartedSessions.Resolve(context.Request));
             Assert.False(identity.CanManagePendingRequests);
             Assert.False(identity.CanManagePartialOutbound);
+            Assert.False(identity.CanManagePalletPlan);
+            Assert.Equal(HttpStatusCode.Forbidden, await TryPlanAsync());
             Assert.False(Assert.IsType<PcWebSessionRefreshResult>(
                 restartedSessions.Refresh(context.Request, loginAt.AddMinutes(10))).Identity.CanManagePendingRequests);
 
@@ -44,18 +60,21 @@ public sealed class PcWebSessionPostgresTests
                 restartedSessions.Refresh(context.Request, loginAt.AddMinutes(11))).Identity.CanManagePendingRequests);
 
             await SetActiveAsync(connectionString, accountId, false);
+            Assert.Equal(HttpStatusCode.Unauthorized, await TryPlanAsync());
             Assert.Null(restartedSessions.Resolve(context.Request));
             Assert.Null(restartedSessions.Refresh(context.Request, loginAt.AddMinutes(12)));
             await SetActiveAsync(connectionString, accountId, true);
             Assert.NotNull(restartedSessions.Resolve(context.Request));
 
             await SetPlatformAsync(connectionString, accountId, "TSD");
+            Assert.Equal(HttpStatusCode.Unauthorized, await TryPlanAsync());
             Assert.Null(restartedSessions.Resolve(context.Request));
             Assert.Null(restartedSessions.Refresh(context.Request, loginAt.AddMinutes(13)));
             await SetPlatformAsync(connectionString, accountId, "BOTH");
-            Assert.NotNull(restartedSessions.Resolve(context.Request));
+            Assert.True(Assert.IsType<PcWebIdentity>(restartedSessions.Resolve(context.Request)).CanManagePalletPlan);
 
             new PcWebSessionStore(connectionString).Revoke(context.Request, loginAt.AddMinutes(14));
+            Assert.Equal(HttpStatusCode.Unauthorized, await TryPlanAsync());
             Assert.Null(restartedSessions.Resolve(context.Request));
             Assert.Null(restartedSessions.Refresh(context.Request, loginAt.AddMinutes(15)));
         }

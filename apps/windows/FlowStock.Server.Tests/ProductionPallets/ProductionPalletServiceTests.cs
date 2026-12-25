@@ -3509,6 +3509,7 @@ public sealed class ProductionPalletServiceTests
         var plan = service.PlanOrder(10);
         var before = harness.Store.GetProductionPalletsByDoc(plan.PrdDocId).Select(pallet => pallet.Id).Order().ToArray();
         await using var host = await ProductionPalletTsdHttpHost.StartAsync(harness);
+        host.Client.DefaultRequestHeaders.Add(WpfMachineAuthorization.KeyHeader, CloseDocumentHttpHost.WpfAdminApiKey);
 
         using var response = await host.Client.PostAsJsonAsync(
             "/api/orders/10/production-pallets/cancel-plan",

@@ -22,6 +22,12 @@ param(
 Set-StrictMode -Version Latest
 $ErrorActionPreference = "Stop"
 
+# Fail before creating any smoke documents if the isolated server credential is absent.
+$script:PlanningMachineKey = $env:FLOWSTOCK_WPF_ADMIN_API_KEY
+if ([string]::IsNullOrWhiteSpace($script:PlanningMachineKey) -or $script:PlanningMachineKey.Trim().Length -lt 32) {
+    throw "Set FLOWSTOCK_WPF_ADMIN_API_KEY for the isolated smoke server before running pallet planning."
+}
+
 function Write-Pass([string] $Message) { Write-Host "PASS: $Message" -ForegroundColor Green }
 function Write-Fail([string] $Message) { Write-Host "FAIL: $Message" -ForegroundColor Red }
 function Write-Step([string] $Message) { Write-Host "`n== $Message ==" -ForegroundColor Cyan }
@@ -127,6 +133,9 @@ function New-HttpClient {
 
 function Invoke-ApiJson([System.Net.Http.HttpClient] $Client, [string] $Method, [string] $Path, $Body = $null) {
     $request = [System.Net.Http.HttpRequestMessage]::new([System.Net.Http.HttpMethod]::new($Method), $Path)
+    if ($Method -eq "POST" -and $Path -match '^/api/orders/\d+/production-pallets/plan$') {
+        $request.Headers.Add("X-FlowStock-WPF-Admin-Key", $script:PlanningMachineKey.Trim())
+    }
     if ($null -ne $Body) {
         $json = $Body | ConvertTo-Json -Depth 12 -Compress
         $request.Content = [System.Net.Http.StringContent]::new($json, [Text.Encoding]::UTF8, "application/json")
