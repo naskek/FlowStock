@@ -2270,6 +2270,68 @@ body.pc-modal-open {
   overflow-x: auto;
 }
 
+.pc-pallet-plan-actions:not(:empty) {
+  display: grid;
+  gap: 8px;
+}
+
+.pc-pallet-plan-actions .btn {
+  white-space: normal;
+}
+
+.pc-pallet-plan-status:not(:empty) {
+  margin-top: 12px;
+  white-space: pre-line;
+  overflow-wrap: anywhere;
+}
+
+.pc-pallet-plan-preview:not(:empty) {
+  margin-top: 12px;
+  padding: 14px;
+  border: 1px solid var(--pc-border);
+  border-radius: 8px;
+  min-width: 0;
+  overflow-x: auto;
+}
+
+.pc-pallet-plan-preview h3,
+.pc-pallet-plan-preview h4 {
+  margin: 0 0 10px;
+}
+
+.pc-pallet-plan-preview h4:not(:first-child) {
+  margin-top: 12px;
+}
+
+.pc-pallet-plan-preview .pc-order-line-detail-table-wrap {
+  max-height: 260px;
+  overflow: auto;
+}
+
+.pc-pallet-plan-buttons {
+  display: flex;
+  flex-wrap: wrap;
+  gap: 8px;
+  margin-top: 12px;
+}
+
+.pc-pallet-capacity-row {
+  display: flex;
+  align-items: center;
+  flex-wrap: wrap;
+  gap: 8px;
+  margin-top: 8px;
+}
+
+.pc-pallet-capacity-row span {
+  flex: 1 1 200px;
+}
+
+.pc-pallet-capacity-row .form-input {
+  flex: 0 1 180px;
+  min-width: 0;
+}
+
 .pc-product-card {
   max-width: 700px;
 }
