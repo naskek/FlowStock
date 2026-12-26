@@ -55,6 +55,7 @@ const preview = {
     { production_pallet_id: 501, hu_code: "HU-int", item_name: "A", planned_qty: 600, source_order_ref: "IN-1", status: "PRINTED", selected_by_default: true },
     { production_pallet_id: 502, hu_code: "HU-int2", item_name: "A", planned_qty: 600, source_order_ref: "IN-2", status: "PLANNED", selected_by_default: false },
   ],
+  adoptable_internal_planned_hus: [{ production_pallet_id: 501, hu_code: "HU-int", item_name: "A", planned_qty: 600, source_order_ref: "IN-1", will_require_reprint: true }],
 };
 const planResult = mode => ({ order_id: 42, mode, production_required: true, message: "OK", newly_planned_pallet_count: 1, planned_pallet_count: 3,
   remaining_qty: 1200, adopted_pallet_count: 1, adopted_qty: 600, bound_warehouse_hu_count: 1, bound_warehouse_qty: 100, skipped_lines: [] });
@@ -130,21 +131,30 @@ async function run() {
   assert.equal(f.posts().length, 0); assert.match(f.el("orderPalletPlanStatus").textContent, /положительный/);
   f.el("palletCapacity-100").value = "2250,5"; f.click("palletCapacityContinue"); await settle();
   assert.equal(f.el("palletChoice-warehouse-0").checked, true);
+  assert.match(f.el("orderPalletPlanStatus").textContent, /HU-int: A, 600, заказ IN-1.*перепечатка в WPF/);
+  assert.match(f.el("palletCoverageSelectionSummary").textContent, /складских HU: 1; из INTERNAL: 1/);
   assert.equal(f.el("palletChoice-warehouse-1").disabled, true);
   assert.equal(f.el("palletChoice-warehouse-1").checked, false);
   f.el("palletChoice-warehouse-1").checked = true; // tampered disabled selection is still excluded
   f.el("palletChoice-internal-0").checked = false;
+  f.el("palletChoice-internal-0").handlers.change();
+  assert.match(f.el("palletCoverageSelectionSummary").textContent, /из INTERNAL: 0/);
   f.el("palletChoice-internal-1").checked = true;
+  f.el("palletChoice-internal-1").handlers.change();
   const write = deferred(); f.setWrite(write.promise);
   const oldHandler = f.el("palletApplySelected").handlers.click;
   f.click("palletApplySelected"); oldHandler();
   assert.equal(f.posts().length, 1, "double submit cannot start another write");
+  assert.equal(f.el("modalCloseBtn").disabled, true, "modal stays open while a plan mutation is in flight");
+  f.api.getOpenOrderModalController().close();
+  assert.ok(f.api.hasOpenOrderModal(), "backdrop/Escape cannot close an in-flight write");
   assert.deepEqual(f.body(), { mode: "apply_selected_coverage_then_plan", capacity_overrides: [{ order_line_id: 100, max_qty_per_hu_override: 2250.5 }],
     selected_warehouse_hus: [{ hu_code: "HU-stock", item_id: 7, target_order_line_id: 100 }], selected_internal_production_pallet_ids: [502], plan_remainder: true });
   assert.equal(f.posts()[0].options.timeoutMs, 120000);
   write.resolve(planResult("apply_selected_coverage_then_plan")); await settle();
   assert.equal(f.reloads, 1); assert.match(f.el("orderPalletPlanStatus").textContent, /Перенесено из INTERNAL/);
   assert.equal(f.el("orderPalletPlanBtn").disabled, false);
+  assert.equal(f.el("modalCloseBtn").disabled, false);
   assert.ok(f.calls.every(c => !c.url.includes("print")), "no physical print API in Web flow");
 
   const cancel = fixture(); await openPlan(cancel); cancel.click("palletActionCancel"); assert.equal(cancel.posts().length, 0);
@@ -169,6 +179,15 @@ async function run() {
   const stale = fixture(); await openPlan(stale); const failWrite = deferred(); stale.setWrite(failWrite.promise);
   stale.click("palletApplySelected"); failWrite.reject(Object.assign(new Error("stale candidate"), { status: 409 })); await settle();
   assert.equal(stale.posts().length, 1); assert.match(stale.el("orderPalletPlanStatus").textContent, /автоматически запрос не повторяется/);
+
+  assert.equal(stale.el("modalCloseBtn").disabled, false);
+
+  const invalidDuringWrite = fixture(); await openPlan(invalidDuringWrite);
+  const deniedWrite = deferred(); invalidDuringWrite.setWrite(deniedWrite.promise);
+  invalidDuringWrite.click("palletPlanFull"); deniedWrite.reject(Object.assign(new Error("Expired"), { status: 401 })); await settle();
+  assert.equal(invalidDuringWrite.posts().length, 1);
+  assert.equal(invalidDuringWrite.invalidations, 1);
+  assert.equal(invalidDuringWrite.api.hasOpenOrderModal(), false, "session loss forcibly closes the busy modal");
 
   const deletion = fixture(); deletion.open(); await settle(); deletion.click("orderPalletRemoveBtn"); await settle();
   assert.equal(deletion.el("palletChoice-remove-2").disabled, true);

@@ -652,6 +652,8 @@
     controller.palletSubmitting = false;
     controller.palletStage = "idle";
     if (openOrderModalController !== controller || !controller.modal.isConnected) return;
+    var closeButton = controller.modal.querySelector("#modalCloseBtn");
+    if (closeButton) closeButton.disabled = false;
     palletArea(controller).innerHTML = "";
     palletStatus(controller, message);
     if (reload) controller.palletLoaded = false;
@@ -684,7 +686,7 @@
     var status = error && error.status;
     if (status === 401) {
       if (deps.onSessionInvalid) deps.onSessionInvalid();
-      controller.close();
+      controller.close(true);
       return;
     }
     if (status === 403) {
@@ -785,7 +787,14 @@
       if (!preview.has_warning && !warehouse.length && !internal.length) return submitPalletAction(controller, "plan", { mode: "full", capacity_overrides: capacity });
       controller.palletStage = "coverage";
       var area = palletArea(controller);
-      palletStatus(controller, preview.message || "Выберите доступное покрытие перед планированием.");
+      var message = preview.message || "Выберите доступное покрытие перед планированием.";
+      var projected = Array.isArray(preview.adoptable_internal_planned_hus) ? preview.adoptable_internal_planned_hus : [];
+      if (projected.length) {
+        message += "\nПрогноз переноса по рекомендации сервера:" + projected.map(function (row) {
+          return "\n" + row.hu_code + ": " + row.item_name + ", " + formatQuantity(row.planned_qty) + ", заказ " + row.source_order_ref + (row.will_require_reprint ? " — потребуется перепечатка в WPF" : "");
+        }).join("");
+      }
+      palletStatus(controller, message);
       area.innerHTML = '<h3>Покрытие заказа перед планированием</h3>' +
         (preview.has_warning && Array.isArray(preview.lines) && preview.lines.length ? '<h4>Ожидаемый внутренний выпуск</h4>' +
           renderOrderHuRowsTable(preview.lines, [
@@ -795,10 +804,21 @@
           ]) : "") +
         (warehouse.length ? '<h4>Свободные складские HU</h4>' + palletChoiceTable(warehouse, "warehouse") : "") +
         (internal.length ? '<h4>Плановые HU из внутренних заказов</h4>' + palletChoiceTable(internal, "internal") : "") +
+        (warehouse.length || internal.length ? '<div id="palletCoverageSelectionSummary" class="pc-status" role="status"></div>' : "") +
         '<div class="pc-pallet-plan-buttons">' + (warehouse.length || internal.length ? palletButton("palletApplySelected", "Применить выбранное и сформировать план", true) : "") +
         palletButton("palletPlanFull", "Сформировать план без выбранного покрытия", !warehouse.length && !internal.length) +
         (preview.has_warning ? palletButton("palletPlanSafe", "Только позиции без предупреждения") : "") + palletButton("palletActionCancel", "Отмена") + '</div>';
       bindPalletCancel(controller, area);
+      function updateCoverageSelectionSummary() {
+        var summary = area.querySelector("#palletCoverageSelectionSummary");
+        if (!summary) return;
+        var selectedWarehouse = selectedPalletRows(area, warehouse, "warehouse").map(function (row) { return row.hu_code; });
+        var selectedInternal = selectedPalletRows(area, internal, "internal").map(function (row) { return Number(row.production_pallet_id); });
+        summary.textContent = "Выбрано складских HU: " + new Set(selectedWarehouse).size + "; из INTERNAL: " + new Set(selectedInternal).size + ". Остаток рассчитает сервер.";
+      }
+      warehouse.forEach(function (row, index) { area.querySelector("#palletChoice-warehouse-" + index).addEventListener("change", updateCoverageSelectionSummary); });
+      internal.forEach(function (row, index) { area.querySelector("#palletChoice-internal-" + index).addEventListener("change", updateCoverageSelectionSummary); });
+      updateCoverageSelectionSummary();
       var safeButton = area.querySelector("#palletPlanSafe");
       if (safeButton) safeButton.disabled = !(Number(preview.safe_line_count) > 0);
       function bind(id, mode) {
@@ -875,6 +895,8 @@
     if (!currentPalletController(controller) || !controller.palletActive || controller.palletSubmitting || !palletPlanState(controller.order)[action]) return;
     controller.palletSubmitting = true;
     controller.palletStage = "submitting";
+    var closeButton = controller.modal.querySelector("#modalCloseBtn");
+    if (closeButton) closeButton.disabled = true;
     palletArea(controller).innerHTML = "";
     palletStatus(controller, action === "plan" ? "Формируем план…" : "Удаляем выбранные паллеты…");
     return palletRequest(controller, action === "plan" ? "plan" : "cancel-plan", body).then(function (result) {
@@ -886,7 +908,11 @@
         if (result.adopted_pallet_count > 0) message += "\nПеренесено из INTERNAL: " + result.adopted_pallet_count + " HU, " + formatQuantity(result.adopted_qty);
         if (Array.isArray(result.reprint_required_hus) && result.reprint_required_hus.length) message += "\nТребуют перепечатки в WPF: " + result.reprint_required_hus.map(function (row) { return row.hu_code; }).join(", ");
         if (result.bound_warehouse_hu_count > 0) message += "\nПривязано складских HU: " + result.bound_warehouse_hu_count + ", количество " + formatQuantity(result.bound_warehouse_qty);
-        if (Array.isArray(result.skipped_lines) && result.skipped_lines.length) message += "\nПропущенные позиции: " + result.skipped_lines.map(function (line) { return line.item_name; }).join(", ");
+        if (Array.isArray(result.skipped_lines) && result.skipped_lines.length) message += "\nПропущенные позиции: " + result.skipped_lines.map(function (line) {
+          var reason = line.skipped_reason === "mixed_group_contains_expected_internal_supply" ? "группа общего HU пропущена целиком" : line.skipped_reason === "expected_internal_supply" ? "ожидается внутренний выпуск" : line.skipped_reason;
+          return line.item_name + (reason ? " — " + reason : "");
+        }).join("; ");
+        if (Array.isArray(result.adoption_skipped_candidates) && result.adoption_skipped_candidates.length) message += "\nНе перенесены HU: " + result.adoption_skipped_candidates.map(function (row) { return row.hu_code + (row.skip_reason ? " — " + row.skip_reason : ""); }).join("; ");
       } else {
         if (!result || result.success !== true || !Array.isArray(result.removed_pallet_ids) || !Array.isArray(result.skipped_pallet_ids)) throw new Error("Сервер не подтвердил удаление выбранных паллет.");
         message = (result.message || "План обработан.") + "\nУбрано паллет: " + result.removed_pallet_count + "; строк: " + result.removed_line_count;
@@ -1021,10 +1047,12 @@
     var closed = false;
     var disposeDismiss = function () {};
 
-    function close() {
+    function close(force) {
       if (closed) {
         return;
       }
+      // Do not allow closing and reopening the same order to double-submit an in-flight write.
+      if (force !== true && openOrderModalController && openOrderModalController.modal === modal && openOrderModalController.palletSubmitting) return;
       closed = true;
       disposeDismiss();
       if (openOrderModalController && openOrderModalController.modal === modal) {

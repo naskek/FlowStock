@@ -2303,6 +2303,11 @@ body.pc-modal-open {
   margin-top: 12px;
 }
 
+.pc-pallet-plan-preview .pc-order-line-detail-table-wrap {
+  max-height: 260px;
+  overflow: auto;
+}
+
 .pc-pallet-plan-buttons {
   display: flex;
   flex-wrap: wrap;

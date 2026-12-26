@@ -31,7 +31,8 @@ internal sealed class CloseDocumentHttpHost : IAsyncDisposable
         CloseDocumentHarness harness,
         InMemoryApiDocStore apiStore,
         Action<ILoggingBuilder>? configureLogging = null,
-        PcWebIdentity? pcIdentity = null)
+        PcWebIdentity? pcIdentity = null,
+        IPcWebSessionResolver? pcSessionResolver = null)
     {
         var builder = WebApplication.CreateBuilder(new WebApplicationOptions
         {
@@ -49,7 +50,7 @@ internal sealed class CloseDocumentHttpHost : IAsyncDisposable
         builder.Services.AddSingleton<MarkingExcelService>();
         builder.Services.AddSingleton<ProductionPalletService>();
         builder.Services.AddSingleton(new WpfMachineAuthorization(WpfAdminApiKey));
-        builder.Services.AddSingleton<IPcWebSessionResolver>(new TestPcWebSessionResolver(pcIdentity));
+        builder.Services.AddSingleton<IPcWebSessionResolver>(pcSessionResolver ?? new TestPcWebSessionResolver(pcIdentity));
         builder.Services.AddSingleton<PartnerRoleResolver>();
 
         var app = builder.Build();
