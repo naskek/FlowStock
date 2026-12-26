@@ -904,7 +904,12 @@
       if (action === "plan") {
         if (!result || Number(result.order_id) !== Number(controller.order.id) || result.mode !== body.mode || typeof result.production_required !== "boolean") throw new Error("Сервер не подтвердил режим планирования.");
         message = result.message || "План обработан.";
-        if (result.production_required) message += "\nНовых паллет: " + formatQuantity(result.newly_planned_pallet_count) + "; всего в плане: " + formatQuantity(result.planned_pallet_count) + "; осталось наполнить: " + formatQuantity(result.remaining_qty);
+        if (result.production_required) {
+          // The server provides a per-call new pallet count only for coverage/adoption modes.
+          var hasNewCount = result.mode === "apply_selected_coverage_then_plan" || result.mode === "adopt_internal_then_plan";
+          message += "\n" + (hasNewCount ? "Новых паллет: " + formatQuantity(result.newly_planned_pallet_count) + "; всего в плане: " : "Всего в плане: ")
+            + formatQuantity(result.planned_pallet_count) + "; осталось наполнить: " + formatQuantity(result.remaining_qty);
+        }
         if (result.adopted_pallet_count > 0) message += "\nПеренесено из INTERNAL: " + result.adopted_pallet_count + " HU, " + formatQuantity(result.adopted_qty);
         if (Array.isArray(result.reprint_required_hus) && result.reprint_required_hus.length) message += "\nТребуют перепечатки в WPF: " + result.reprint_required_hus.map(function (row) { return row.hu_code; }).join(", ");
         if (result.bound_warehouse_hu_count > 0) message += "\nПривязано складских HU: " + result.bound_warehouse_hu_count + ", количество " + formatQuantity(result.bound_warehouse_qty);

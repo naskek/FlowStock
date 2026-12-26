@@ -57,8 +57,11 @@ const preview = {
   ],
   adoptable_internal_planned_hus: [{ production_pallet_id: 501, hu_code: "HU-int", item_name: "A", planned_qty: 600, source_order_ref: "IN-1", will_require_reprint: true }],
 };
-const planResult = mode => ({ order_id: 42, mode, production_required: true, message: "OK", newly_planned_pallet_count: 1, planned_pallet_count: 3,
-  remaining_qty: 1200, adopted_pallet_count: 1, adopted_qty: 600, bound_warehouse_hu_count: 1, bound_warehouse_qty: 100, skipped_lines: [] });
+const planResult = mode => {
+  const selected = mode === "apply_selected_coverage_then_plan";
+  return { order_id: 42, mode, production_required: true, message: "OK", newly_planned_pallet_count: selected ? 1 : 0, planned_pallet_count: 3,
+    remaining_qty: 1200, adopted_pallet_count: selected ? 1 : 0, adopted_qty: selected ? 600 : 0, bound_warehouse_hu_count: selected ? 1 : 0, bound_warehouse_qty: selected ? 100 : 0, skipped_lines: [] };
+};
 const deletePreview = { order_id: 42, rows: [
   { pallet_id: 501, hu_code: "HU-int", item_name: "A", planned_qty: 600, is_selectable: true, is_selected_by_default: true, return_plan_warning: "IN-1 will reopen" },
   { pallet_id: 502, hu_code: "HU-own", item_name: "A", planned_qty: 600, is_selectable: true, is_selected_by_default: true },
@@ -153,6 +156,7 @@ async function run() {
   assert.equal(f.posts()[0].options.timeoutMs, 120000);
   write.resolve(planResult("apply_selected_coverage_then_plan")); await settle();
   assert.equal(f.reloads, 1); assert.match(f.el("orderPalletPlanStatus").textContent, /Перенесено из INTERNAL/);
+  assert.match(f.el("orderPalletPlanStatus").textContent, /Новых паллет: 1; всего в плане: 3/);
   assert.equal(f.el("orderPalletPlanBtn").disabled, false);
   assert.equal(f.el("modalCloseBtn").disabled, false);
   assert.ok(f.calls.every(c => !c.url.includes("print")), "no physical print API in Web flow");
@@ -166,6 +170,11 @@ async function run() {
   assert.equal(empty.body().mode, "full");
   const internal = fixture({ ...baseOrder, order_type: "INTERNAL" }); await openPlan(internal);
   assert.equal(internal.body().mode, "full"); assert.ok(internal.calls.every(c => !c.url.includes("pre-plan-coverage")));
+  for (const ordinary of [safe, full, empty, internal]) {
+    const status = ordinary.el("orderPalletPlanStatus").textContent;
+    assert.match(status, /Всего в плане: 3; осталось наполнить: 1200/);
+    assert.doesNotMatch(status, /Новых паллет:/, "ordinary modes do not expose a server per-call new pallet count");
+  }
 
   const bad = fixture(); bad.setPreview(Promise.resolve({ ok: true, order_id: 999 })); await openPlan(bad);
   assert.equal(bad.posts().length, 0); assert.match(bad.el("orderPalletPlanStatus").textContent, /Некорректный/);
