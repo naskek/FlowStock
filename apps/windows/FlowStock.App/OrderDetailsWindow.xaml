@@ -115,6 +115,7 @@
         <Grid Grid.Row="1">
             <Grid.RowDefinitions>
                 <RowDefinition Height="Auto" />
+                <RowDefinition Height="Auto" />
                 <RowDefinition Height="*" />
             </Grid.RowDefinitions>
             <Grid Grid.Row="0" Margin="0,0,0,8">
@@ -155,7 +156,26 @@
                     </Grid>
                 </GroupBox>
             </Grid>
-            <Grid Grid.Row="1" VerticalAlignment="Stretch" HorizontalAlignment="Stretch">
+            <GroupBox x:Name="OrderCommercialSummaryGroup" Grid.Row="1" Header="Стоимость заказа" Margin="0,0,0,8" Padding="8,4" Visibility="Collapsed">
+                <StackPanel>
+                    <WrapPanel>
+                        <StackPanel Orientation="Horizontal" Margin="0,0,24,0">
+                            <TextBlock Text="Всего с НДС: " />
+                            <TextBlock x:Name="OrderTotalGrossText" FontWeight="SemiBold" />
+                        </StackPanel>
+                        <StackPanel Orientation="Horizontal" Margin="0,0,24,0">
+                            <TextBlock Text="Отгружено: " />
+                            <TextBlock x:Name="OrderShippedGrossText" FontWeight="SemiBold" />
+                        </StackPanel>
+                        <StackPanel Orientation="Horizontal">
+                            <TextBlock Text="Осталось отгрузить: " />
+                            <TextBlock x:Name="OrderRemainingGrossText" FontWeight="SemiBold" />
+                        </StackPanel>
+                    </WrapPanel>
+                    <TextBlock x:Name="OrderCommercialSummaryNote" Margin="0,4,0,0" TextWrapping="Wrap" Visibility="Collapsed" />
+                </StackPanel>
+            </GroupBox>
+            <Grid Grid.Row="2" VerticalAlignment="Stretch" HorizontalAlignment="Stretch">
                 <DataGrid x:Name="OrderLinesGrid" AutoGenerateColumns="False" IsReadOnly="True"
                           VerticalAlignment="Stretch"
                           HorizontalAlignment="Stretch"
