@@ -2341,15 +2341,11 @@ public partial class MainWindow : Window
 
     private void OrdersGrid_MouseDoubleClick(object sender, MouseButtonEventArgs e)
     {
-        if (IsUiPreview) return;
-
         OpenSelectedOrder();
     }
 
     private void OrdersGrid_KeyDown(object sender, KeyEventArgs e)
     {
-        if (IsUiPreview) return;
-
         if (e.Key == Key.Enter)
         {
             e.Handled = true;
@@ -2359,6 +2355,15 @@ public partial class MainWindow : Window
 
     private void OpenSelectedOrder()
     {
+        if (IsUiPreview)
+        {
+            if (OrdersGrid.SelectedItem != null)
+            {
+                new OrderDetailsWindow(new UiPreviewContext()) { Owner = this }.ShowDialog();
+            }
+            return;
+        }
+
         if (OrdersGrid.SelectedItem is not Order order)
         {
             MessageBox.Show("Выберите заказ.", "Заказы", MessageBoxButton.OK, MessageBoxImage.Information);

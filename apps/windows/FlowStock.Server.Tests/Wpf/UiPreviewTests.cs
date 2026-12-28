@@ -23,6 +23,38 @@ public sealed class UiPreviewTests
     }
 
     [Fact]
+    public async Task Order_summary_preview_uses_real_read_only_card_and_hides_for_internal()
+    {
+        await OnUiThread(() =>
+        {
+            var window = new OrderDetailsWindow(new UiPreviewContext());
+            try
+            {
+                var group = (GroupBox)window.FindName("OrderCommercialSummaryGroup");
+                var total = (TextBlock)window.FindName("OrderTotalGrossText");
+                var shipped = (TextBlock)window.FindName("OrderShippedGrossText");
+                var remaining = (TextBlock)window.FindName("OrderRemainingGrossText");
+                var culture = System.Globalization.CultureInfo.GetCultureInfo("ru-RU");
+                Assert.Equal(Visibility.Visible, group.Visibility);
+                Assert.Equal(703301.94m.ToString("N2", culture) + " руб.", total.Text);
+                Assert.Equal(12810m.ToString("N2", culture) + " руб.", shipped.Text);
+                Assert.Equal(690491.94m.ToString("N2", culture) + " руб.", remaining.Text);
+                Assert.False(((Button)window.FindName("SaveButton")).IsEnabled);
+                Assert.False(((Button)window.FindName("PlanPalletsButton")).IsEnabled);
+                var type = (ComboBox)window.FindName("TypeCombo");
+                type.SelectedIndex = 1;
+                Assert.Equal(Visibility.Collapsed, group.Visibility);
+                type.SelectedIndex = 0;
+                Assert.Equal(Visibility.Visible, group.Visibility);
+            }
+            finally
+            {
+                window.Close();
+            }
+        });
+    }
+
+    [Fact]
     public async Task Main_window_and_every_settings_page_are_backend_free_and_fail_closed()
     {
         await OnUiThread(() =>

@@ -1,5 +1,6 @@
 using System.Windows;
 using System.Windows.Data;
+using FlowStock.Core.Models;
 
 namespace FlowStock.App;
 
@@ -296,5 +297,48 @@ public partial class LocationSettingsPage
         ArgumentNullException.ThrowIfNull(preview);
         InitializeComponent();
         UiPreviewContext.Prepare(this);
+    }
+}
+
+// Read-only synthetic order using the very same XAML and summary renderer.
+public partial class OrderDetailsWindow
+{
+    public OrderDetailsWindow(UiPreviewContext preview)
+    {
+        ArgumentNullException.ThrowIfNull(preview);
+        _isUiPreview = true;
+        _services = null!;
+        _huBinding = null!;
+        _liveRefreshSubscription = null!;
+        InitializeComponent();
+        Title = "Заказ: DEMO-270";
+        UiPreviewContext.Prepare(this);
+
+        OrderRefBox.Text = "DEMO-270";
+        TypeCombo.ItemsSource = _typeOptions;
+        TypeCombo.SelectedIndex = 0;
+        PartnerCombo.Text = "Демонстрационный контрагент";
+        PartnerCombo.IsEnabled = false;
+        DueDatePicker.IsEnabled = false;
+        CommentBox.IsReadOnly = true;
+        AllowPartialOutboundCheckBox.IsEnabled = false;
+        SetOrderStatusPresentation("IN_PROGRESS", "Частично отгружен");
+
+        _lines.Add(new OrderLineView { Id = 1, ItemName = "Демо-товар A", QtyOrdered = 378, QtyShipped = 100, QtyRemaining = 278, UnitPriceGross = 128.10m });
+        _lines.Add(new OrderLineView { Id = 2, ItemName = "Демо-товар B", QtyOrdered = 1824, QtyRemaining = 1824, UnitPriceGross = 24.40m });
+        _lines.Add(new OrderLineView { Id = 3, ItemName = "Демо-товар C", QtyOrdered = 4200, QtyRemaining = 4200, UnitPriceGross = 70.15m });
+        _lines.Add(new OrderLineView { Id = 4, ItemName = "Демо-товар D", QtyOrdered = 1890, QtyRemaining = 1890, UnitPriceGross = 131.15m });
+        _lines.Add(new OrderLineView { Id = 5, ItemName = "Демо-товар E", QtyOrdered = 1824, QtyRemaining = 1824, UnitPriceGross = 37.21m });
+        OrderLinesGrid.ItemsSource = _lines;
+        // No production selection/edit handlers may operate in preview.
+        OrderLinesGrid.IsHitTestVisible = false;
+        OrderLinesGrid.Focusable = false;
+        TypeCombo.SelectionChanged += (_, _) =>
+        {
+            var isCustomer = GetSelectedOrderType() == OrderType.Customer;
+            UnitPriceGrossColumn.Visibility = VatRateColumn.Visibility = isCustomer ? Visibility.Visible : Visibility.Collapsed;
+            UpdateCommercialSummary();
+        };
+        UpdateCommercialSummary();
     }
 }

@@ -23,6 +23,11 @@ public partial class OrderDetailsWindow : Window
     private readonly ObservableCollection<Partner> _partners = new();
     private readonly List<Partner> _partnersAll = new();
     private readonly ObservableCollection<OrderLineView> _lines = new();
+    // Server preview of new, unsaved automatic prices. Never used as write intent.
+    private readonly Dictionary<OrderLineView, decimal> _automaticPricePreviews = new();
+    private bool _orderLinesLoaded = true;
+    private bool _commercialShipmentMetricsAvailable = true;
+    private readonly bool _isUiPreview;
     private readonly HashSet<long> _customPalletCapacityLineIds = new();
     private readonly List<OrderTypeOption> _typeOptions = new()
     {
@@ -327,6 +332,9 @@ public partial class OrderDetailsWindow : Window
             OrderStatusMapper.StatusToString(OrderStatus.Draft),
             OrderStatusMapper.StatusToDisplayName(OrderStatus.Draft, OrderType.Customer));
         _lines.Clear();
+        _automaticPricePreviews.Clear();
+        _orderLinesLoaded = true;
+        _commercialShipmentMetricsAvailable = true;
         _customPalletCapacityLineIds.Clear();
         _productionPalletHuLocked = false;
         _huBinding.ResetForNewOrder();
@@ -389,9 +397,10 @@ public partial class OrderDetailsWindow : Window
         SetOrderStatusPresentation(_order.OperatorStatusPresentation);
 
         _lines.Clear();
-        var lines = _services.WpfReadApi.TryGetOrderLines(_order.Id, out var apiLines)
-            ? apiLines
-            : Array.Empty<OrderLineView>();
+        _automaticPricePreviews.Clear();
+        _orderLinesLoaded = _services.WpfReadApi.TryGetOrderLines(_order.Id, out var apiLines);
+        _commercialShipmentMetricsAvailable = _orderLinesLoaded;
+        var lines = _orderLinesLoaded ? apiLines : Array.Empty<OrderLineView>();
         foreach (var line in lines)
         {
             line.MixedPalletGroupNumber = ProductionPalletGroupHelper.ParseNumber(line.ProductionPalletGroup);
@@ -1646,6 +1655,10 @@ public partial class OrderDetailsWindow : Window
             UnitPriceGross = qtyDialog.ChangeUnitPriceGross ? qtyDialog.UnitPriceGross : null
         };
         _lines.Add(line);
+        if (!qtyDialog.ChangeUnitPriceGross && preview?.AutomaticUnitPriceGross is decimal automaticPrice)
+        {
+            _automaticPricePreviews[line] = automaticPrice;
+        }
 
         RefreshLineMetrics();
         if (orderType == OrderType.Customer)
@@ -1855,7 +1868,7 @@ public partial class OrderDetailsWindow : Window
                 defaultUomCode,
                 showCommercialTerms: orderType == OrderType.Customer,
                 vatRate: selectedLine.VatRate,
-                currentUnitPriceGross: selectedLine.UnitPriceGross,
+                currentUnitPriceGross: OrderCommercialSummary.ResolvePrice(selectedLine, GetAutomaticPricePreview(selectedLine)),
                 commercialTermsLocked: selectedLine.CommercialTermsLocked,
                 requirePriceForSave: false)
             {
@@ -2184,6 +2197,7 @@ public partial class OrderDetailsWindow : Window
         }
 
         _lines.Remove(targetLine);
+        _automaticPricePreviews.Remove(targetLine);
         _selectedLine = null;
         MarkDirty();
         ForceOrderLinesGridRefresh();
@@ -2419,7 +2433,7 @@ public partial class OrderDetailsWindow : Window
 
     private void OrderLinesGrid_SelectionChanged(object sender, System.Windows.Controls.SelectionChangedEventArgs e)
     {
-        if (_suppressOrderLineSelectionChanged)
+        if (_isUiPreview || _suppressOrderLineSelectionChanged)
         {
             return;
         }
@@ -2574,7 +2588,11 @@ public partial class OrderDetailsWindow : Window
 
     private void RefreshLineMetrics()
     {
-        if (_lines.Count == 0) return;
+        if (_lines.Count == 0)
+        {
+            UpdateCommercialSummary();
+            return;
+        }
         var type = GetSelectedOrderType();
         if (_orderId.HasValue && !_hasUnsavedChanges && TryRefreshPersistedOrderLineMetricsFromApi(type))
         {
@@ -2586,6 +2604,7 @@ public partial class OrderDetailsWindow : Window
             : new Dictionary<long, double>();
         var processedByLine = new Dictionary<long, double>();
         var apiLinesById = new Dictionary<long, OrderLineView>();
+        _commercialShipmentMetricsAvailable = !_orderId.HasValue || type == OrderType.Internal;
 
         if (_orderId.HasValue)
         {
@@ -2602,6 +2621,7 @@ public partial class OrderDetailsWindow : Window
                 {
                     apiLinesById = apiLines.ToDictionary(line => line.Id, line => line);
                     processedByLine = apiLines.ToDictionary(line => line.Id, line => line.QtyShipped);
+                    _commercialShipmentMetricsAvailable = _lines.All(line => line.Id <= 0 || processedByLine.ContainsKey(line.Id));
                 }
             }
         }
@@ -2640,12 +2660,15 @@ public partial class OrderDetailsWindow : Window
         RefreshOrderLinesGridPreservingSelection();
         UpdateMarkingExportButton();
         SyncHuBindingLines();
+        UpdateCommercialSummary();
     }
 
     private bool TryRefreshPersistedOrderLineMetricsFromApi(OrderType type)
     {
         if (!_orderId.HasValue || !_services.WpfReadApi.TryGetOrderLines(_orderId.Value, out var apiLines))
         {
+            _commercialShipmentMetricsAvailable = false;
+            UpdateCommercialSummary();
             return false;
         }
 
@@ -2654,10 +2677,16 @@ public partial class OrderDetailsWindow : Window
         {
             if (!metricsByLine.TryGetValue(line.Id, out var persisted))
             {
+                _commercialShipmentMetricsAvailable = false;
+                UpdateCommercialSummary();
                 return false;
             }
 
             OrderLineCanonicalPresentation.ApplyPersistedLine(line, persisted, type);
+            if (!_hasUnsavedChanges)
+            {
+                line.UnitPriceGross = persisted.UnitPriceGross;
+            }
         }
 
         if (_order != null)
@@ -2670,7 +2699,51 @@ public partial class OrderDetailsWindow : Window
         RefreshOrderLinesGridPreservingSelection();
         UpdatePalletButtons();
         SyncHuBindingLines();
+        _commercialShipmentMetricsAvailable = true;
+        UpdateCommercialSummary();
         return true;
+    }
+
+    private decimal? GetAutomaticPricePreview(OrderLineView line) =>
+        _automaticPricePreviews.TryGetValue(line, out var price) ? price : null;
+
+    private void UpdateCommercialSummary()
+    {
+        var type = GetSelectedOrderType();
+        OrderCommercialSummaryGroup.Visibility = type == OrderType.Customer ? Visibility.Visible : Visibility.Collapsed;
+        if (type != OrderType.Customer)
+        {
+            return;
+        }
+
+        var summary = _orderLinesLoaded && _commercialShipmentMetricsAvailable
+            ? OrderCommercialSummary.Calculate(type, _order?.Status ?? OrderStatus.Draft, _lines, GetAutomaticPricePreview)
+            : null;
+        if (summary == null)
+        {
+            OrderTotalGrossText.Text = OrderShippedGrossText.Text = OrderRemainingGrossText.Text = "—";
+            OrderCommercialSummaryNote.Text = _orderLinesLoaded && _commercialShipmentMetricsAvailable
+                ? "Не удалось рассчитать стоимость заказа."
+                : "Не удалось получить актуальные строки или количество отгрузки.";
+            OrderCommercialSummaryNote.Visibility = Visibility.Visible;
+            return;
+        }
+
+        var culture = CultureInfo.GetCultureInfo("ru-RU");
+        OrderTotalGrossText.Text = summary.Total.Format(culture);
+        OrderShippedGrossText.Text = summary.Shipped.Format(culture);
+        OrderRemainingGrossText.Text = summary.Remaining.Format(culture);
+        var notes = new List<string>();
+        if (summary.Total.MissingPriceLines > 0)
+        {
+            notes.Add($"Неполный итог: без цены строк — {summary.Total.MissingPriceLines}. Учтены только известные цены.");
+        }
+        if (summary.HasAutomaticPreview)
+        {
+            notes.Add("Автоматические цены новых строк предварительные до сохранения заказа.");
+        }
+        OrderCommercialSummaryNote.Text = string.Join(" ", notes);
+        OrderCommercialSummaryNote.Visibility = notes.Count > 0 ? Visibility.Visible : Visibility.Collapsed;
     }
 
     private void UpdateEmptyState()
@@ -2680,6 +2753,8 @@ public partial class OrderDetailsWindow : Window
 
     private bool EnsureEditable(bool showMessage = true)
     {
+        if (_isUiPreview) return false;
+
         if (_order != null && _order.Status is OrderStatus.Shipped or OrderStatus.Cancelled or OrderStatus.Merged)
         {
             if (showMessage)
@@ -3080,6 +3155,7 @@ public partial class OrderDetailsWindow : Window
         HuBoundColumn.Visibility = Visibility.Visible;
         UnitPriceGrossColumn.Visibility = isCustomer ? Visibility.Visible : Visibility.Collapsed;
         VatRateColumn.Visibility = isCustomer ? Visibility.Visible : Visibility.Collapsed;
+        OrderCommercialSummaryGroup.Visibility = isCustomer ? Visibility.Visible : Visibility.Collapsed;
         if (isCustomer)
         {
             SyncHuBindingLines();
@@ -3125,6 +3201,10 @@ public partial class OrderDetailsWindow : Window
         else
         {
             SetOrderStatusPresentation(_order.OperatorStatusPresentation);
+        }
+        if (GetSelectedOrderType() == OrderType.Internal)
+        {
+            _automaticPricePreviews.Clear();
         }
         UpdateTypeUi();
         RefreshLineMetrics();
