@@ -1,4 +1,5 @@
 using System.Reflection;
+using System.Xml.Linq;
 using FlowStock.App;
 using FlowStock.Core.Models;
 
@@ -544,17 +545,30 @@ public sealed class WpfHuReservationApiGuardTests
     {
         var xaml = ReadRepoFile("apps", "windows", "FlowStock.App", "OrderDetailsWindow.xaml");
 
-        Assert.DoesNotContain("Grid.Row=\"1\" Height=\"255\"", xaml, StringComparison.Ordinal);
-        Assert.Contains("<Grid Grid.Row=\"1\" VerticalAlignment=\"Stretch\" HorizontalAlignment=\"Stretch\">", xaml);
+        // Verify the actual layout contract, not the previous hard-coded row index.
+        var doc = XDocument.Parse(xaml);
+        XNamespace wpf = "http://schemas.microsoft.com/winfx/2006/xaml/presentation";
+        XNamespace x = "http://schemas.microsoft.com/winfx/2006/xaml";
+        var dataGrid = Assert.Single(doc.Descendants(wpf + "DataGrid")
+            .Where(node => (string?)node.Attribute(x + "Name") == "OrderLinesGrid"));
+        var grid = Assert.IsType<XElement>(dataGrid.Parent);
+        Assert.Equal(wpf + "Grid", grid.Name);
 
-        var gridStart = xaml.IndexOf("<DataGrid x:Name=\"OrderLinesGrid\"", StringComparison.Ordinal);
-        Assert.True(gridStart >= 0);
-        var gridEnd = xaml.IndexOf("SelectionChanged=\"OrderLinesGrid_SelectionChanged\"", gridStart, StringComparison.Ordinal);
-        Assert.True(gridEnd > gridStart);
-        var gridHeader = xaml[gridStart..gridEnd];
-        Assert.Contains("VerticalAlignment=\"Stretch\"", gridHeader);
-        Assert.Contains("HorizontalAlignment=\"Stretch\"", gridHeader);
-        Assert.DoesNotContain("Height=", gridHeader, StringComparison.Ordinal);
+        foreach (var element in new[] { grid, dataGrid })
+        {
+            Assert.Equal("Stretch", (string?)element.Attribute("VerticalAlignment"));
+            Assert.Equal("Stretch", (string?)element.Attribute("HorizontalAlignment"));
+            Assert.Null(element.Attribute("Height"));
+            Assert.Null(element.Attribute("MaxHeight"));
+        }
+
+        Assert.Equal("OrderLinesGrid_SelectionChanged", (string?)dataGrid.Attribute("SelectionChanged"));
+        var parent = Assert.IsType<XElement>(grid.Parent);
+        var rows = Assert.Single(parent.Elements(wpf + "Grid.RowDefinitions"));
+        var rowIndex = (int?)grid.Attribute("Grid.Row");
+        Assert.NotNull(rowIndex);
+        Assert.Equal("*", (string?)rows.Elements(wpf + "RowDefinition")
+            .ElementAt(rowIndex!.Value).Attribute("Height"));
     }
 
     private static string ReadRepoFile(params string[] parts)
