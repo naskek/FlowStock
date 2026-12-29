@@ -74,7 +74,8 @@ internal static class OrderCoveragePlanCompensationService
             store,
             targetOrderId,
             lockedTransfers,
-            _ => true);
+            _ => true,
+            allowProducedRelease: true);
     }
 
     internal static OrderCoveragePlanCompensationResult ReverseForTargetLines(
@@ -113,7 +114,8 @@ internal static class OrderCoveragePlanCompensationService
         IDataStore store,
         long targetOrderId,
         IReadOnlyList<OrderCoverageTransfer> lockedTransfers,
-        Func<OrderCoverageTransfer, bool> predicate)
+        Func<OrderCoverageTransfer, bool> predicate,
+        bool allowProducedRelease = false)
     {
         var selected = lockedTransfers
             .Where(IsUncompensatedPlannedAdoption)
@@ -133,14 +135,50 @@ internal static class OrderCoveragePlanCompensationService
                 sourceOrderId => sourceOrderId,
                 sourceOrderId => RequireReversibleSourceOrder(store, sourceOrderId));
 
+        // Only whole-order cancellation may release completed adopted production.
+        // Edit and selected-plan removal still require reversible future pallets.
+        var producedReleaseStore = allowProducedRelease ? store as IOrderCoverageProductionCreditStore : null;
+        var producedTransferIds = new HashSet<long>();
+        if (producedReleaseStore != null)
+        {
+            producedReleaseStore.LockNormalizedHus(selected.Select(transfer => transfer.HuCode).ToArray());
+            foreach (var transfer in selected)
+            {
+                var pallet = store.GetProductionPalletByHuForUpdate(transfer.HuCode);
+                if (pallet?.Id == transfer.ProductionPalletId
+                    && string.Equals(pallet.Status, ProductionPalletStatus.Filled, StringComparison.OrdinalIgnoreCase))
+                {
+                    producedTransferIds.Add(transfer.Id);
+                }
+            }
+        }
+
         var restoredLineIds = ResolveRestoredSourceOrderLines(store, selected, sourceOrders);
-        var restoredPrdDocIds = ResolveRestoredSourcePrdDocs(store, selected, sourceOrders);
+        var restoredPrdDocIds = ResolveRestoredSourcePrdDocs(
+            store, selected.Where(transfer => !producedTransferIds.Contains(transfer.Id)).ToArray(), sourceOrders);
         var qtyToRestoreByLineId = new Dictionary<long, double>();
         var affectedTargetLineIds = new HashSet<long>();
         var compensatedCount = 0;
 
         foreach (var transfer in selected)
         {
+            if (producedTransferIds.Contains(transfer.Id))
+            {
+                var restoredByTransferLineId = transfer.Lines.ToDictionary(
+                    line => line.Id,
+                    line => restoredLineIds[new SourceLineKey(transfer.SourceOrderId, line.SourceOrderLineId)]);
+                producedReleaseStore!.CompensateProducedOrderCoverageTransfer(
+                    transfer, restoredByTransferLineId, DateTime.UtcNow);
+                foreach (var line in transfer.Lines)
+                {
+                    affectedTargetLineIds.Add(line.TargetOrderLineId);
+                    var restoredId = restoredByTransferLineId[line.Id];
+                    qtyToRestoreByLineId[restoredId] = qtyToRestoreByLineId.GetValueOrDefault(restoredId) + line.TransferredQty;
+                }
+                compensatedCount++;
+                continue;
+            }
+
             var lineCompensations = transfer.Lines
                 .Select(line =>
                 {

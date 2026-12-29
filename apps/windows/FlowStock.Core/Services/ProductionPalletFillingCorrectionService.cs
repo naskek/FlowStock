@@ -796,6 +796,15 @@ public sealed class ProductionPalletFillingCorrectionService
             }
         }
 
+        // An erroneous-fill correction would invalidate the source INTERNAL's
+        // credited production. Do not silently leave that order over-produced.
+        if (store is IOrderCoverageProductionCreditStore creditsStore
+            && creditsStore.HasProducedCoverageCreditForPallet(pallet.Id))
+        {
+            AddBlocker(blockers, ProductionPalletFillingCorrectionErrorCodes.ProducedCoverageCredited,
+                "Выпуск HU уже зачтён в исходный INTERNAL после отмены CUSTOMER. Требуется отдельная компенсация учёта выпуска.");
+        }
+
         if (correctionStore.HasActiveReservationForHu(normalizedHu))
         {
             AddBlocker(

@@ -100,6 +100,7 @@ internal static class OrderReceiptRemainingCalculator
             .GroupBy(line => line.ItemId)
             .ToDictionary(group => group.Key, group => group.OrderBy(line => line.Id).ToList());
         var totals = lines.ToDictionary(line => line.Id, _ => 0d);
+        AddProducedCoverageCredits(dataStore, orderId, totals);
 
         try
         {
@@ -152,6 +153,7 @@ internal static class OrderReceiptRemainingCalculator
             .OrderBy(line => line.Id)
             .ToList();
         var totals = lines.ToDictionary(line => line.Id, _ => 0d);
+        AddProducedCoverageCredits(dataStore, orderId, totals);
         var linesByItem = lines
             .GroupBy(line => line.ItemId)
             .ToDictionary(group => group.Key, group => group.OrderBy(line => line.Id).ToList());
@@ -272,6 +274,18 @@ internal static class OrderReceiptRemainingCalculator
         totals[orderLineId] = totals.TryGetValue(orderLineId, out var current)
             ? current + qty
             : qty;
+    }
+
+    private static void AddProducedCoverageCredits(
+        IDataStore dataStore, long orderId, IDictionary<long, double> totals)
+    {
+        if (dataStore is not IOrderCoverageProductionCreditStore creditsStore)
+            return;
+
+        foreach (var credit in creditsStore.GetProducedCoverageCreditsByOrderLine(orderId))
+        {
+            if (totals.ContainsKey(credit.Key)) AddProducedQty(totals, credit.Key, credit.Value);
+        }
     }
 
     private static bool IsMockStoreException(Exception ex)

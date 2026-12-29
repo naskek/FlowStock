@@ -42,8 +42,8 @@ reserved_by_line AS (
     GROUP BY p.order_line_id
 ),
 direct_produced_by_line AS (
-    SELECT dl.order_line_id,
-           SUM(dl.qty) AS qty_received
+    SELECT order_line_id, SUM(qty_received) AS qty_received FROM (
+    SELECT dl.order_line_id, SUM(dl.qty) AS qty_received
     FROM candidate_order_lines col
     INNER JOIN doc_lines dl ON dl.order_line_id = col.id
     INNER JOIN docs d ON d.id = dl.doc_id
@@ -57,6 +57,10 @@ direct_produced_by_line AS (
           WHERE newer.replaces_line_id = dl.id
       )
     GROUP BY dl.order_line_id
+    UNION ALL
+    SELECT c.source_order_line_id, c.qty FROM order_coverage_production_credits c
+    INNER JOIN candidate_order_lines col ON col.id = c.source_order_line_id
+    ) sources GROUP BY order_line_id
 ),
 unlinked_produced_by_item AS (
     SELECT d.order_id,

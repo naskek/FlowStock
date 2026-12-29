@@ -8,6 +8,7 @@ public static class OrderCoverageTransferType
 public static class OrderCoverageCompensationKind
 {
     public const string ReturnPlan = "RETURN_PLAN";
+    public const string ReleaseProduced = "RELEASE_PRODUCED";
 }
 
 public sealed class OrderCoverageTransfer
