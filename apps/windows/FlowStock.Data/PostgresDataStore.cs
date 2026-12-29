@@ -595,8 +595,8 @@ reserved_by_line AS (
     GROUP BY p.order_line_id
 ),
 direct_produced_by_line AS (
-    SELECT dl.order_line_id,
-           SUM(dl.qty) AS qty_received
+    SELECT order_line_id, SUM(qty_received) AS qty_received FROM (
+    SELECT dl.order_line_id, SUM(dl.qty) AS qty_received
     FROM order_lines_scope ols
     INNER JOIN doc_lines dl ON dl.order_line_id = ols.id
     INNER JOIN docs d ON d.id = dl.doc_id
@@ -610,6 +610,10 @@ direct_produced_by_line AS (
           WHERE newer.replaces_line_id = dl.id
       )
     GROUP BY dl.order_line_id
+    UNION ALL
+    SELECT c.source_order_line_id, c.qty FROM order_coverage_production_credits c
+    INNER JOIN order_lines_scope ols ON ols.id = c.source_order_line_id
+    ) sources GROUP BY order_line_id
 ),
 receipt_ledger_by_doc_item_hu AS (
     SELECT l.doc_id,
@@ -5904,6 +5908,9 @@ SELECT COALESCE(SUM(
         WHEN pp.order_line_id = @order_line_id THEN pp.planned_qty
         ELSE 0
     END
+), 0) + COALESCE((
+    SELECT SUM(c.qty) FROM order_coverage_production_credits c
+    WHERE c.source_order_line_id = @order_line_id
 ), 0)
 FROM production_pallets pp
 WHERE pp.status = @filled_status
@@ -6774,8 +6781,8 @@ reserved_by_line AS (
     GROUP BY p.order_line_id
 ),
 direct_produced_by_line AS (
-    SELECT dl.order_line_id,
-           SUM(dl.qty) AS qty_received
+    SELECT order_line_id, SUM(qty_received) AS qty_received FROM (
+    SELECT dl.order_line_id, SUM(dl.qty) AS qty_received
     FROM candidate_order_lines col
     INNER JOIN doc_lines dl ON dl.order_line_id = col.id
     INNER JOIN docs d ON d.id = dl.doc_id
@@ -6789,6 +6796,10 @@ direct_produced_by_line AS (
           WHERE newer.replaces_line_id = dl.id
       )
     GROUP BY dl.order_line_id
+    UNION ALL
+    SELECT c.source_order_line_id, c.qty FROM order_coverage_production_credits c
+    INNER JOIN candidate_order_lines col ON col.id = c.source_order_line_id
+    ) sources GROUP BY order_line_id
 ),
 unlinked_produced_by_item AS (
     SELECT d.order_id,
@@ -7314,6 +7325,9 @@ direct_receipt_totals AS (
         UNION ALL
         SELECT order_line_id, sum_qty
         FROM filled_pallet_totals
+        UNION ALL
+        SELECT c.source_order_line_id, c.qty FROM order_coverage_production_credits c
+        INNER JOIN order_line_scope ols ON ols.id = c.source_order_line_id
     ) receipt_sources
     GROUP BY order_line_id
 ),
@@ -9909,6 +9923,9 @@ receipt_totals AS (
         UNION ALL
         SELECT order_line_id, qty_received
         FROM filled_pallet_receipt_totals
+        UNION ALL
+        SELECT c.source_order_line_id, c.qty FROM order_coverage_production_credits c
+        INNER JOIN line_scope ls ON ls.id = c.source_order_line_id
     ) receipt_sources
     GROUP BY order_line_id
 ),
@@ -10422,6 +10439,9 @@ receipt_totals AS (
         UNION ALL
         SELECT order_line_id, sum_qty
         FROM filled_pallet_totals
+        UNION ALL
+        SELECT c.source_order_line_id, c.qty FROM order_coverage_production_credits c
+        INNER JOIN order_line_scope ols ON ols.id = c.source_order_line_id
     ) receipt_sources
     GROUP BY order_line_id
 ),
@@ -10766,6 +10786,9 @@ internal_receipt_by_line AS (
         UNION ALL
         SELECT order_line_id, qty_received
         FROM internal_filled_pallet_by_line
+        UNION ALL
+        SELECT c.source_order_line_id, c.qty FROM order_coverage_production_credits c
+        INNER JOIN internal_order_lines iol ON iol.id = c.source_order_line_id
     ) internal_receipt_sources
     GROUP BY order_line_id
 ),
@@ -11130,6 +11153,9 @@ receipt_by_line AS (
         UNION ALL
         SELECT order_line_id, qty_received
         FROM filled_pallet_by_line
+        UNION ALL
+        SELECT c.source_order_line_id, c.qty FROM order_coverage_production_credits c
+        INNER JOIN internal_order_lines iol ON iol.id = c.source_order_line_id
     ) receipt_sources
     GROUP BY order_line_id
 ),
@@ -17744,6 +17770,7 @@ WHERE n.nspname = current_schema();";
             "orders",
             "order_lines",
             "order_receipt_plan_lines",
+            "order_coverage_production_credits",
             "docs",
             "doc_lines",
             "production_pallets",
@@ -17820,6 +17847,9 @@ WHERE n.nspname = current_schema();";
             ("orders", "allow_partial_outbound"),
             ("order_lines", "unit_price_gross"),
             ("order_lines", "vat_rate"),
+            ("order_coverage_production_credits", "transfer_line_id"),
+            ("order_coverage_production_credits", "source_order_line_id"),
+            ("order_coverage_production_credits", "qty"),
         };
 
         foreach (var (table, column) in requiredColumns)

@@ -419,7 +419,7 @@ public sealed class ProductionPalletAdoptionProvenancePostgresTests
     }
 
     [Fact]
-    public void CustomerCancel_DoesNotReverseAdoptedFilledPallet()
+    public void CustomerCancel_RejectsAdoptedFilledPalletWithoutConfirmedLedger()
     {
         var connectionString = ResolvePostgresTestConnectionString();
         if (connectionString == null)
@@ -430,11 +430,14 @@ public sealed class ProductionPalletAdoptionProvenancePostgresTests
         using var fixture = AdoptionFixture.Create(connectionString, mixed: false);
         var store = new PostgresDataStore(connectionString);
         store.Initialize();
+        fixture.SetSingleSourceQty(200);
+        store.UpdateOrderLineQty(fixture.TargetOrderLineIdsByItemId.Values.Single(), 200);
+        var future = fixture.AddSecondSourcePallet();
 
         store.AdoptSelectedProductionPallets(
             fixture.TargetPrdDocId,
             fixture.TargetOrderId,
-            [fixture.BuildSelectedAdoption()]);
+            [fixture.BuildSelectedAdoption(palletId: future.Id, huCode: future.Hu), fixture.BuildSelectedAdoption()]);
         fixture.ConsumeSourceDemandAndDeleteOperationalSourceRows();
         fixture.SetCurrentPalletStatus(ProductionPalletStatus.Filled);
 
@@ -443,9 +446,139 @@ public sealed class ProductionPalletAdoptionProvenancePostgresTests
 
         Assert.Equal(OrderStatus.InProgress, store.GetOrder(fixture.TargetOrderId)?.Status);
         Assert.Equal(OrderStatus.Merged, store.GetOrder(fixture.SourceOrderId)?.Status);
-        var transfer = Assert.Single(store.GetOrderCoverageTransfersByTargetOrder(fixture.TargetOrderId));
-        Assert.Null(transfer.CompensationKind);
-        Assert.Null(transfer.CompensatedAt);
+        var transfers = store.GetOrderCoverageTransfersByTargetOrder(fixture.TargetOrderId);
+        Assert.Equal(2, transfers.Count);
+        Assert.All(transfers, transfer =>
+        {
+            Assert.Null(transfer.CompensationKind);
+            Assert.Null(transfer.CompensatedAt);
+        });
+        Assert.Empty(store.GetOrderLines(fixture.SourceOrderId));
+        Assert.Empty(store.GetDocsByOrder(fixture.SourceOrderId));
+        Assert.Equal(fixture.TargetOrderId, store.GetProductionPalletByHu(future.Hu)?.OrderId);
+        Assert.Empty(store.GetProducedCoverageCreditsByOrderLine(fixture.SourceOrderId));
+    }
+
+    [Fact]
+    public void CustomerCancel_ReleasesCompletedAdoptionAndReturnsOnlyFuturePlan()
+    {
+        var connectionString = ResolvePostgresTestConnectionString();
+        if (connectionString == null) return;
+
+        using var fixture = AdoptionFixture.Create(connectionString, mixed: false);
+        var store = new PostgresDataStore(connectionString);
+        store.Initialize();
+        fixture.SetSingleSourceQty(300);
+        var itemId = fixture.TargetOrderLineIdsByItemId.Keys.Single();
+        store.UpdateOrderLineQty(fixture.TargetOrderLineIdsByItemId[itemId], 300);
+        var second = fixture.AddSecondSourcePallet();
+        store.AdoptSelectedProductionPallets(fixture.TargetPrdDocId, fixture.TargetOrderId,
+            [fixture.BuildSelectedAdoption(), fixture.BuildSelectedAdoption(palletId: second.Id, huCode: second.Hu)]);
+        fixture.SetSingleSourceQty(100);
+        fixture.DeleteSourcePrdDoc();
+        store.MarkProductionPalletsPrinted(fixture.TargetOrderId, [second.Id], DateTime.UtcNow);
+        var filledDocId = fixture.CompleteAdoptedInDedicatedReceipt(store);
+        var own = fixture.CompleteOrdinaryTargetPallet(store);
+        var receiptQty = store.GetLedgerQtyByDocItemHu(filledDocId, itemId, fixture.HuCode);
+        var ledgerCount = store.CountLedgerEntriesByDocId(filledDocId);
+        Assert.Equal(100d, receiptQty, 6);
+        Assert.Contains(fixture.HuCode, store.GetReservedOrderReceiptHuCodes(), StringComparer.OrdinalIgnoreCase);
+
+        var service = new OrderService(store);
+        service.CancelOrder(fixture.TargetOrderId);
+        service.CancelOrder(fixture.TargetOrderId); // retry must not duplicate demand or credit
+
+        Assert.Equal(OrderStatus.Cancelled, store.GetOrder(fixture.TargetOrderId)?.Status);
+        Assert.Equal(OrderStatus.InProgress, store.GetOrder(fixture.SourceOrderId)?.Status);
+        var sourceLine = Assert.Single(store.GetOrderLines(fixture.SourceOrderId));
+        Assert.Equal(300d, sourceLine.QtyOrdered, 6);
+        var remaining = Assert.Single(store.GetOrderReceiptRemaining(fixture.SourceOrderId));
+        Assert.Equal(100d, remaining.QtyReceived, 6);
+        Assert.Equal(200d, remaining.QtyRemaining, 6);
+        Assert.Equal(100d, store.GetProducedCoverageCreditsByOrderLine(fixture.SourceOrderId)[sourceLine.Id], 6);
+        Assert.Equal(100d, store.GetFilledProductionPalletQtyByOrderLine(sourceLine.Id), 6);
+        var readModel = Assert.Single(store.GetOrderLineViewsByOrderIds([fixture.SourceOrderId])[fixture.SourceOrderId]);
+        Assert.Equal(100d, readModel.QtyProduced, 6);
+        Assert.Equal(200d, readModel.QtyRemaining, 6);
+        var need = Assert.Single(store.GetProductionNeedRows(true).Where(row => row.ItemId == itemId));
+        Assert.Equal(200d, need.OpenInternalOrderQty, 6);
+        Assert.Equal(200d, need.FreeStockQty, 6);
+        var warehouse = Assert.Single(store.GetWarehouseProductionStateInternalOrdersByItem()[itemId]);
+        Assert.Equal(200d, warehouse.RemainingQty, 6);
+        Assert.Equal(100d, warehouse.ProducedQty, 6);
+        Assert.Equal(ledgerCount, store.CountLedgerEntriesByDocId(filledDocId));
+        Assert.Equal(receiptQty, store.GetLedgerQtyByDocItemHu(filledDocId, itemId, fixture.HuCode), 6);
+        Assert.Equal(DocStatus.Closed, store.GetDoc(filledDocId)?.Status);
+        var filled = store.GetProductionPalletByHu(fixture.HuCode)!;
+        Assert.Equal(filledDocId, filled.PrdDocId);
+        Assert.Equal(fixture.TargetOrderId, filled.OrderId); // immutable historical ownership
+        Assert.Equal(ProductionPalletStatus.Filled, filled.Status);
+        Assert.Equal(DocStatus.Closed, store.GetDoc(own.DocId)?.Status);
+        Assert.Equal(100d, store.GetLedgerQtyByDocItemHu(own.DocId, itemId, own.Hu), 6);
+        Assert.Equal(OperationalHuSemanticCode.OnStock,
+            Assert.IsType<HuOperatorOperationalClassification>(HuOperatorClassifier.Classify(store.GetForHu(own.Hu)!)).StateCode);
+        var returned = store.GetProductionPalletByHu(second.Hu)!;
+        Assert.Equal(fixture.SourceOrderId, returned.OrderId);
+        Assert.Equal(ProductionPalletStatus.Planned, returned.Status);
+        Assert.Null(returned.PrintedAt);
+        var classification = Assert.IsType<HuOperatorOperationalClassification>(HuOperatorClassifier.Classify(store.GetForHu(fixture.HuCode)!));
+        Assert.Equal(OperationalHuSemanticCode.OnStock, classification.StateCode);
+        Assert.DoesNotContain(fixture.HuCode, store.GetReservedOrderReceiptHuCodes(), StringComparer.OrdinalIgnoreCase);
+        var candidate = Assert.Single(store.GetHuReservationCandidateSources(null, [itemId], [])
+            .Where(row => string.Equals(row.HuCode, fixture.HuCode, StringComparison.OrdinalIgnoreCase)));
+        Assert.Equal(100d, candidate.Qty, 6);
+        Assert.Null(candidate.ReservedByOrderId);
+        var transfers = store.GetOrderCoverageTransfersByTargetOrder(fixture.TargetOrderId);
+        Assert.Equal(OrderCoverageCompensationKind.ReleaseProduced, transfers.Single(row => row.ProductionPalletId == fixture.ProductionPalletId).CompensationKind);
+        Assert.Equal(OrderCoverageCompensationKind.ReturnPlan, transfers.Single(row => row.ProductionPalletId == second.Id).CompensationKind);
+
+        // Historical pallet ownership must not prevent a new full-HU reservation.
+        var (nextOrderId, nextLineId) = fixture.AddRebindingCustomer(store, itemId);
+        var applied = new OrderHuBindingApplyFinalService(store).ApplyFinal(nextOrderId, new OrderHuBindingApplyFinalRequest
+        {
+            Mode = OrderHuBindingApplyFinalRequest.ReplaceFinalSelectionMode,
+            Lines = [new OrderHuBindingApplyFinalLineRequest
+            {
+                OrderLineId = nextLineId,
+                ExpectedBoundHuCodes = [],
+                FinalHuCodes = [fixture.HuCode]
+            }]
+        });
+        Assert.True(applied.Ok);
+        Assert.Equal(100d, Assert.Single(applied.AppliedLines).ReservedQty, 6);
+        Assert.Equal(100d, Assert.Single(store.GetOrderReceiptPlanLines(nextOrderId)).QtyPlanned, 6);
+        Assert.Equal(ledgerCount, store.CountLedgerEntriesByDocId(filledDocId));
+        Assert.Equal(100d, store.GetProducedCoverageCreditsByOrderLine(fixture.SourceOrderId)[sourceLine.Id], 6);
+    }
+
+    [Fact]
+    public void CustomerCancel_CompletedMixedAdoptionRestoresDeletedSourceLinesAsProducedWithoutNewPrd()
+    {
+        var connectionString = ResolvePostgresTestConnectionString();
+        if (connectionString == null) return;
+
+        using var fixture = AdoptionFixture.Create(connectionString, mixed: true);
+        var store = new PostgresDataStore(connectionString);
+        store.Initialize();
+        store.AdoptSelectedProductionPallets(fixture.TargetPrdDocId, fixture.TargetOrderId, [fixture.BuildSelectedAdoption()]);
+        fixture.ConsumeSourceDemandAndDeleteOperationalSourceRows();
+        var filledDocId = fixture.CompleteAdoptedInDedicatedReceipt(store);
+
+        new OrderService(store).CancelOrder(fixture.TargetOrderId);
+
+        Assert.Equal(OrderStatus.Cancelled, store.GetOrder(fixture.TargetOrderId)?.Status);
+        Assert.Equal(OrderStatus.Shipped, store.GetOrder(fixture.SourceOrderId)?.Status);
+        Assert.Equal("SHIPPED", fixture.ReadRawSourceStatus());
+        Assert.Empty(store.GetDocsByOrder(fixture.SourceOrderId));
+        Assert.Equal(new[] { 40d, 60d }, store.GetOrderLines(fixture.SourceOrderId).Select(line => line.QtyOrdered).Order().ToArray());
+        Assert.All(store.GetOrderReceiptRemaining(fixture.SourceOrderId), line =>
+        {
+            Assert.Equal(line.QtyOrdered, line.QtyReceived, 6);
+            Assert.Equal(0d, line.QtyRemaining, 6);
+        });
+        Assert.Equal(2, store.CountLedgerEntriesByDocId(filledDocId));
+        Assert.Equal(OperationalHuSemanticCode.OnStock,
+            Assert.IsType<HuOperatorOperationalClassification>(HuOperatorClassifier.Classify(store.GetForHu(fixture.HuCode)!)).StateCode);
     }
 
     [Theory]
@@ -701,6 +834,7 @@ public sealed class ProductionPalletAdoptionProvenancePostgresTests
         private readonly long _targetPartnerId;
         private readonly long[] _itemIds;
         private readonly List<long> _extraItemIds = new();
+        private readonly List<long> _extraOrderIds = new();
         private readonly long[] _sourceDocLineIds;
 
         private AdoptionFixture(
@@ -1000,6 +1134,60 @@ VALUES(@timestamp, @doc_id, @item_id, @location_id, 1, @hu, @hu);";
             return (AddFixturePallet(SourceOrderId, SourcePrdDocId, SourceOrderLineIds.Single(), 100, hu, filled: false), hu);
         }
 
+        public long CompleteAdoptedInDedicatedReceipt(PostgresDataStore store)
+        {
+            long docId = 0;
+            store.ExecuteInTransaction(tx =>
+            {
+                var now = DateTime.UtcNow;
+                docId = tx.AddDoc(new Doc
+                {
+                    DocRef = $"{Token}-dedicated-prd", Type = DocType.ProductionReceipt,
+                    Status = DocStatus.Draft, OrderId = TargetOrderId, OrderRef = $"{Token}-target", CreatedAt = now
+                });
+                tx.AssignProductionPalletToPrdDoc(ProductionPalletId, docId);
+                tx.MarkProductionPalletFilled(ProductionPalletId, now, null);
+                foreach (var line in tx.GetDocLines(docId))
+                {
+                    tx.AddLedgerEntry(new LedgerEntry
+                    {
+                        DocId = docId, Timestamp = now, ItemId = line.ItemId, LocationId = _locationId,
+                        QtyDelta = line.Qty, HuCode = HuCode
+                    });
+                }
+                tx.UpdateDocStatus(docId, DocStatus.Closed, now);
+            });
+            return docId;
+        }
+
+        public (long DocId, string Hu) CompleteOrdinaryTargetPallet(PostgresDataStore store)
+        {
+            var hu = $"{Token}-own-filled-HU";
+            var docId = store.AddDoc(new Doc
+            {
+                DocRef = $"{Token}-own-filled-prd", Type = DocType.ProductionReceipt, Status = DocStatus.Draft,
+                OrderId = TargetOrderId, OrderRef = $"{Token}-target", CreatedAt = DateTime.UtcNow
+            });
+            AddFixturePallet(TargetOrderId, docId, TargetOrderLineIdsByItemId[_itemIds[0]], 100, hu, filled: true);
+            return (docId, hu);
+        }
+
+        public (long OrderId, long LineId) AddRebindingCustomer(PostgresDataStore store, long itemId)
+        {
+            var orderId = store.AddOrder(new Order
+            {
+                OrderRef = $"{Token}-next", Type = OrderType.Customer, PartnerId = _targetPartnerId,
+                Status = OrderStatus.InProgress, CreatedAt = DateTime.UtcNow
+            });
+            _extraOrderIds.Add(orderId);
+            var lineId = store.AddOrderLine(new OrderLine
+            {
+                OrderId = orderId, ItemId = itemId, QtyOrdered = 100,
+                ProductionPurpose = ProductionLinePurpose.CustomerOrder
+            });
+            return (orderId, lineId);
+        }
+
         public long AddOrdinaryTargetPallet()
         {
             return AddFixturePallet(TargetOrderId, TargetPrdDocId,
@@ -1203,7 +1391,7 @@ DELETE FROM order_coverage_transfers
 WHERE source_order_id = @source_order_id OR target_order_id = @target_order_id;
 
 DELETE FROM order_receipt_plan_lines
-WHERE order_id = @target_order_id;
+WHERE order_id = ANY(@order_ids);
 
 DELETE FROM ledger
 WHERE UPPER(BTRIM(COALESCE(hu_code, hu, ''))) = UPPER(BTRIM(@hu))
@@ -1242,7 +1430,7 @@ WHERE id = ANY(@item_ids);";
             command.Parameters.AddWithValue("pallet_id", ProductionPalletId);
             command.Parameters.AddWithValue("doc_line_ids", _sourceDocLineIds);
             command.Parameters.AddWithValue("doc_ids", new[] { SourcePrdDocId, TargetPrdDocId });
-            command.Parameters.AddWithValue("order_ids", new[] { SourceOrderId, TargetOrderId });
+            command.Parameters.AddWithValue("order_ids", new[] { SourceOrderId, TargetOrderId }.Concat(_extraOrderIds).ToArray());
             command.Parameters.AddWithValue("partner_id", _targetPartnerId);
             command.Parameters.AddWithValue("location_id", _locationId);
             command.Parameters.AddWithValue("hu", HuCode);
