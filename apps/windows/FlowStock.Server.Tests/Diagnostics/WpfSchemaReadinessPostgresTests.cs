@@ -29,6 +29,8 @@ public sealed class WpfSchemaReadinessPostgresTests
     [InlineData("notification_table", "Missing table 'business_notifications'", true)]
     [InlineData("notification_revision", "Missing column 'orders.notification_revision'", true)]
     [InlineData("notification_payload", "Missing column 'business_notifications.payload'", true)]
+    [InlineData("coverage_credit_table", "Missing table 'order_coverage_production_credits'", true)]
+    [InlineData("coverage_credit_qty", "Missing column 'order_coverage_production_credits.qty'", true)]
     [InlineData("missing_constraint", "Missing constraint 'ck_orders_terminal_partial_outbound_false'", true)]
     [InlineData("nonnullable_order_id", "'marking_order.order_id' must be nullable", true)]
     [InlineData("nonnullable_order_id", "'marking_order.order_id' must be nullable", false)]
@@ -74,6 +76,12 @@ public sealed class WpfSchemaReadinessPostgresTests
                     break;
                 case "notification_payload":
                     RunSql(admin, $"ALTER TABLE \"{schema}\".business_notifications DROP COLUMN payload;");
+                    break;
+                case "coverage_credit_table":
+                    RunSql(admin, $"DROP TABLE \"{schema}\".order_coverage_production_credits;");
+                    break;
+                case "coverage_credit_qty":
+                    RunSql(admin, $"ALTER TABLE \"{schema}\".order_coverage_production_credits DROP COLUMN qty;");
                     break;
                 case "missing_migrations":
                     RunSql(admin, $"DROP TABLE \"{schema}\".schema_migrations;");
@@ -139,6 +147,7 @@ public sealed class WpfSchemaReadinessPostgresTests
         "schema_migrations",
         "items", "item_types", "vat_rates", "partner_item_sale_prices",
         "write_off_reasons", "orders", "order_lines", "order_receipt_plan_lines",
+        "order_coverage_production_credits",
         "docs", "doc_lines", "production_pallets", "production_pallet_lines",
         "ledger", "tsd_devices", "marking_order", "marking_code", "client_blocks",
         "warehouse_action_bundles", "warehouse_action_lines", "warehouse_tasks",
